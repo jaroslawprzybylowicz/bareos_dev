@@ -22,10 +22,17 @@
 #ifndef BAREOS_STORED_DEVICE_H_
 #define BAREOS_STORED_DEVICE_H_
 
+class JobControlRecord;
+
 namespace storagedaemon {
+
+class DeviceControlRecord;
+struct BootStrapRecord;
+struct DeviceRecord;
 
 bool FirstOpenDevice(DeviceControlRecord* dcr);
 bool FixupDeviceBlockWriteError(DeviceControlRecord* dcr, int retries = 4);
+bool DrainRingBufferWithEotFixup(DeviceControlRecord* dcr);
 void SetStartVolPosition(DeviceControlRecord* dcr);
 void SetNewVolumeParameters(DeviceControlRecord* dcr);
 void SetNewFileParameters(DeviceControlRecord* dcr);

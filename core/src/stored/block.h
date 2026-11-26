@@ -27,9 +27,14 @@
 #ifndef BAREOS_STORED_BLOCK_H_
 #define BAREOS_STORED_BLOCK_H_
 
+#include <cstddef>
+#include <cstdint>
+#include <span>
+
 namespace storagedaemon {
 
 class Device; /* for forward reference */
+class DeviceControlRecord;
 
 #define MAX_BLOCK_LENGTH 20000000 /**< this is a sort of sanity check */
 #define DEFAULT_BLOCK_SIZE                                 \
@@ -53,6 +58,32 @@ class Device; /* for forward reference */
 #define RECHDR1_LENGTH 20
 #define RECHDR2_LENGTH 12
 #define WRITE_RECHDR_LENGTH RECHDR2_LENGTH
+
+inline constexpr uint32_t kBlkHdrLenOffset = 4;
+inline constexpr uint32_t kBlkHdrNumOffset = 8;
+inline constexpr uint32_t kBlkHdrIdOffset = 12;
+
+// Exact BB02 Block 0 Volume Label wire classifier:
+// BB02 header (24 bytes): [12..15] == "BB02"
+// First record header (12 bytes at offset 24): [24..27] big-endian FileIndex
+// equal to PRE_LABEL (-1) or VOL_LABEL (-2).
+constexpr bool IsBb02VolumeLabelBlock(std::span<const uint8_t> buf) noexcept
+{
+  if (buf.size() < static_cast<std::size_t>(BLKHDR2_LENGTH + RECHDR2_LENGTH)) {
+    return false;
+  }
+  if (buf[kBlkHdrIdOffset + 0] != 'B' || buf[kBlkHdrIdOffset + 1] != 'B'
+      || buf[kBlkHdrIdOffset + 2] != '0' || buf[kBlkHdrIdOffset + 3] != '2') {
+    return false;
+  }
+  const uint32_t raw_fi
+      = (static_cast<uint32_t>(buf[BLKHDR2_LENGTH + 0]) << 24)
+        | (static_cast<uint32_t>(buf[BLKHDR2_LENGTH + 1]) << 16)
+        | (static_cast<uint32_t>(buf[BLKHDR2_LENGTH + 2]) << 8)
+        | static_cast<uint32_t>(buf[BLKHDR2_LENGTH + 3]);
+  const int32_t fi = static_cast<int32_t>(raw_fi);
+  return fi == -1 /* PRE_LABEL */ || fi == -2 /* VOL_LABEL */;
+}
 
 /* Tape label and version definitions */
 #define BareosId "Bareos 2.0 immortal\n"
@@ -119,6 +150,8 @@ void EmptyBlock(DeviceBlock* block);
 void FreeBlock(DeviceBlock* block);
 void PrintBlockReadErrors(JobControlRecord* jcr, DeviceBlock* block);
 void SerBlockHeader(DeviceBlock* block);
+bool FlushPendingJobMedia(DeviceControlRecord* dcr);
+bool TerminateWritingVolume(DeviceControlRecord* dcr);
 
 } /* namespace storagedaemon */
 

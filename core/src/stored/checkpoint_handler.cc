@@ -21,8 +21,11 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA
 
 #include "checkpoint_handler.h"
 
-#include "stored/stored_jcr_impl.h"
+#include "stored/block.h"
+#include "stored/dev.h"
+#include "stored/device.h"
 #include "stored/device_control_record.h"
+#include "stored/stored_jcr_impl.h"
 
 #include <chrono>
 
@@ -45,12 +48,15 @@ void CheckpointHandler::UpdateFileList(JobControlRecord* jcr)
 
 void CheckpointHandler::UpdateJobmediaRecord(JobControlRecord* jcr)
 {
-  Dmsg0(100, T_("... create job media record\n"));
-  jcr->sd_impl->dcr->DirCreateJobmediaRecord(false);
+  DeviceControlRecord* dcr = (jcr && jcr->sd_impl) ? jcr->sd_impl->dcr : nullptr;
+  if (!dcr || !dcr->WroteVol) { return; }
 
-  jcr->sd_impl->dcr->VolFirstIndex = jcr->sd_impl->dcr->VolLastIndex;
-  jcr->sd_impl->dcr->StartFile = jcr->sd_impl->dcr->EndFile;
-  jcr->sd_impl->dcr->StartBlock = jcr->sd_impl->dcr->EndBlock + 1;
+  Dmsg0(100, T_("... create job media record\n"));
+  if (!dcr->DirCreateJobmediaRecord(false)) { return; }
+
+  dcr->VolFirstIndex = dcr->VolLastIndex;
+  dcr->StartFile = dcr->EndFile;
+  dcr->StartBlock = dcr->EndBlock + 1;
 }
 
 void CheckpointHandler::UpdateJobrecord(JobControlRecord* jcr)
@@ -63,9 +69,27 @@ void CheckpointHandler::UpdateJobrecord(JobControlRecord* jcr)
 void CheckpointHandler::DoBackupCheckpoint(JobControlRecord* jcr)
 {
   Dmsg0(100, T_("Checkpoint: Syncing current backup status to catalog\n"));
+  DeviceControlRecord* dcr = (jcr && jcr->sd_impl) ? jcr->sd_impl->dcr : nullptr;
+  if (dcr && !dcr->spooling && dcr->dev && dcr->dev->HasRingBuffer()) {
+    if (!DrainRingBufferWithEotFixup(dcr)) {
+      if (jcr && !jcr->IsJobCanceled()) {
+        jcr->setJobStatusWithPriorityCheck(JS_ErrorTerminated);
+      }
+      ClearReadyForCheckpoint();
+      return;
+    }
+  }
+
   UpdateJobrecord(jcr);
   UpdateFileList(jcr);
-  UpdateJobmediaRecord(jcr);
+  if (dcr && !dcr->spooling && dcr->dev) {
+    dcr->dev->rLock();
+    const bool flush_ok = FlushPendingJobMedia(dcr);
+    if (flush_ok) { UpdateJobmediaRecord(jcr); }
+    dcr->dev->Unlock();
+  } else {
+    UpdateJobmediaRecord(jcr);
+  }
 
   ClearReadyForCheckpoint();
 

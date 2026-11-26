@@ -525,6 +525,14 @@ if(NOT client-only)
   bareos_add_test(
     backend_parse LINK_LIBRARIES Bareos::Lib GTest::gtest_main backend-utils
   )
+  bareos_add_test(
+    tape_ring_buf_constexpr_test LINK_LIBRARIES Bareos::LibSD Bareos::Lib
+                                                GTest::gtest_main
+  )
+  bareos_add_test(
+    tape_ring_buf_test LINK_LIBRARIES Bareos::LibSD Bareos::Lib
+                                      GTest::gtest_main
+  )
 endif()
 
 add_executable(env_tester env_tester.cc)

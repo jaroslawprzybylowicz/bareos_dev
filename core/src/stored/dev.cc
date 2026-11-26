@@ -210,6 +210,14 @@ static void InitiateDevice(JobControlRecord* jcr, Device* dev)
   dev->max_open_vols = dev->device_resource->max_open_vols;
   dev->vol_poll_interval = dev->device_resource->vol_poll_interval;
   dev->max_spool_size = dev->device_resource->max_spool_size;
+  dev->ring_buffer_size = dev->device_resource->ring_buffer_size;
+  dev->ring_buffer_low_watermark
+      = dev->device_resource->ring_buffer_low_watermark;
+  dev->ring_buffer_min_speed = dev->device_resource->ring_buffer_min_speed;
+  dev->ring_buffer_min_speed_threshold
+      = dev->device_resource->ring_buffer_min_speed_threshold;
+  dev->ring_buffer_min_speed_recovery
+      = dev->device_resource->ring_buffer_min_speed_recovery;
   dev->drive = dev->device_resource->drive;
   dev->drive_index = dev->device_resource->drive_index;
   dev->access_mode = dev->device_resource->access_mode;
@@ -912,6 +920,18 @@ void Device::ClearVolhdr()
 }
 
 // Close the device.
+bool Device::UsesAnsiIbmLabels(
+    const DeviceControlRecord* dcr) const noexcept
+{
+  if (label_type != B_BAREOS_LABEL) { return true; }
+  if (device_resource && device_resource->label_type != B_BAREOS_LABEL) {
+    return true;
+  }
+  if (VolCatInfo.LabelType != B_BAREOS_LABEL) { return true; }
+  if (dcr && dcr->VolCatInfo.LabelType != B_BAREOS_LABEL) { return true; }
+  return HasCap(CAP_CHECKLABELS);
+}
+
 bool Device::close(DeviceControlRecord* dcr)
 {
   // Called with dcr=nullptr on termination (from destructor) .
@@ -924,6 +944,17 @@ bool Device::close(DeviceControlRecord* dcr)
     Dmsg2(100, "device %s already closed vol=%s\n", print_name(),
           VolHdr.VolumeName);
     goto bail_out; /* already closed */
+  }
+
+  if (HasRingBuffer()) {
+    if (dcr && CanWrite()) {
+      if (!DrainRingBuffer(dcr)) {
+        DiscardRingBuffer();
+        retval = false;
+      }
+    } else if (!dcr || !HasUnreplayedRingData()) {
+      DiscardRingBuffer();
+    }
   }
 
   if (!norewindonclose) { OfflineOrRewind(); }
@@ -960,6 +991,10 @@ bool Device::close(DeviceControlRecord* dcr)
   file_addr = 0;
   EndFile = EndBlock = 0;
   open_mode = DeviceMode::kUndefined;
+  if (!dcr || num_writers == 0) {
+    SetPendingEotMount(false);
+    SetRingUnrecoverableError(false);
+  }
   ClearVolhdr();
   VolCatInfo = VolumeCatalogInfo{};
   if (tid) {

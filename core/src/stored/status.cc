@@ -318,6 +318,14 @@ static void ListDevices(JobControlRecord* jcr,
                  edit_uint64_with_commas(dev->block_num, b2));
       sp->send(msg, len);
 
+      if (dev->HasRingBuffer()) {
+        PoolMem rb_msg(PM_MESSAGE);
+        dev->FormatRingBufferStatus(rb_msg);
+        if (rb_msg.c_str()[0] != '\0') {
+          sp->send(rb_msg, static_cast<int>(strlen(rb_msg.c_str())));
+        }
+      }
+
       trigger_device_status_hook(jcr, device_resource, sp,
                                  bSdEventVolumeStatus);
     } else {

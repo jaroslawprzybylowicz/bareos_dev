@@ -29,6 +29,7 @@
 #include "stored/askdir.h"
 #include "stored/stored.h"
 #include "stored/acquire.h"
+#include "stored/device.h"
 #include "stored/checkpoint_handler.h"
 #include "stored/fd_cmds.h"
 #include "stored/stored_globals.h"
@@ -625,32 +626,34 @@ bool DoAppendData(JobControlRecord* jcr, BareosSocket* bs, const char* what)
   // Create Job status for end of session label
   jcr->setJobStatusWithPriorityCheck(ok ? JS_Terminated : JS_ErrorTerminated);
 
-  if (ok && bs == jcr->file_bsock) {
-    // Terminate connection with FD
-    bs->fsend(OK_append);
-    DoFdCommands(jcr); /* finish dialog with FD */
-  } else if (bs == jcr->store_bsock) {
-    bs->fsend(OK_replicate);
-  } else {
-    bs->fsend("3999 Failed append\n");
-  }
-
   if (jcr->sd_impl->dcr) {
+    DeviceControlRecord* dcr = jcr->sd_impl->dcr;
     Dmsg1(200, "Write EOS label JobStatus=%c\n", jcr->getJobStatus());
+
+    // Drain buffered data blocks first (when writing directly to tape, not
+    // spooling) so StartBlock/EndBlock/StartFile/EndFile in EOS_LABEL reflect
+    // actual physical tape coordinates.
+    if (ok && !jcr->IsJobCanceled() && !dcr->spooling
+        && dcr->dev->HasRingBuffer()) {
+      if (!DrainRingBufferWithEotFixup(dcr)) {
+        jcr->setJobStatusWithPriorityCheck(JS_ErrorTerminated);
+        ok = false;
+      }
+    }
 
     /* Check if we can still write. This may not be the case
      * if we are at the end of the tape or we got a fatal I/O error. */
-    if (ok || jcr->sd_impl->dcr->dev->CanWrite()) {
+    if (ok || dcr->dev->CanWrite()) {
       // take into account the fact that GetFileIndex() may return -1
       // if no file is currently getting processed.
       // This should only happen if no file was send to begin with!
       jcr->JobFiles = std::max(file_currently_processed.GetFileIndex(), 0);
-      if (!WriteSessionLabel(jcr->sd_impl->dcr, EOS_LABEL)) {
+      if (!WriteSessionLabel(dcr, EOS_LABEL)) {
         // Print only if ok and not cancelled to avoid spurious messages
         if (ok && !jcr->IsJobCanceled()) {
           Jmsg1(jcr, M_FATAL, 0,
                 T_("Error writing end session label. ERR=%s\n"),
-                jcr->sd_impl->dcr->dev->bstrerror());
+                dcr->dev->bstrerror());
         }
         jcr->setJobStatusWithPriorityCheck(JS_ErrorTerminated);
         ok = false;
@@ -658,35 +661,62 @@ bool DoAppendData(JobControlRecord* jcr, BareosSocket* bs, const char* what)
       Dmsg0(90, "back from write_end_session_label()\n");
 
       // Flush out final partial block of this session
-      if (!jcr->sd_impl->dcr->WriteBlockToDevice()) {
+      if (!dcr->WriteBlockToDevice()) {
         // Print only if ok and not cancelled to avoid spurious messages
         if (ok && !jcr->IsJobCanceled()) {
           Jmsg2(jcr, M_FATAL, 0,
                 T_("Fatal append error on device %s: ERR=%s\n"),
-                jcr->sd_impl->dcr->dev->print_name(),
-                jcr->sd_impl->dcr->dev->bstrerror());
+                dcr->dev->print_name(), dcr->dev->bstrerror());
           Dmsg0(100, T_("Set ok=FALSE after WriteBlockToDevice.\n"));
         }
         jcr->setJobStatusWithPriorityCheck(JS_ErrorTerminated);
         ok = false;
-      } else if (ok && !jcr->IsJobCanceled()) {
-        // Send attributes of the final partial block of the session
-        if (file_currently_processed.GetFileIndex() > 0) {
-          processed_files.push_back(std::move(file_currently_processed));
+      } else {
+        if (!dcr->spooling && dcr->dev->HasRingBuffer()
+            && !jcr->IsJobCanceled()) {
+          if (!DrainRingBufferWithEotFixup(dcr)) {
+            jcr->setJobStatusWithPriorityCheck(JS_ErrorTerminated);
+            ok = false;
+          }
         }
-        SaveFullyProcessedFilesAttributes(jcr, processed_files);
+        if (ok && !jcr->IsJobCanceled()) {
+          // Send attributes of the final partial block of the session
+          if (file_currently_processed.GetFileIndex() > 0) {
+            processed_files.push_back(std::move(file_currently_processed));
+          }
+          SaveFullyProcessedFilesAttributes(jcr, processed_files);
+        }
       }
     }
+  }
 
+  // Only acknowledge append success to FD after buffered blocks & EOS_LABEL
+  // have been durably flushed to physical media.
+  if (ok && bs == jcr->file_bsock) {
+    bs->fsend(OK_append);
+    DoFdCommands(jcr); /* finish dialog with FD */
+  } else if (ok && bs == jcr->store_bsock) {
+    bs->fsend(OK_replicate);
+  } else {
+    bs->fsend("3999 Failed append\n");
+  }
+
+  if (jcr->sd_impl->dcr) {
     if (!ok && !jcr->is_JobStatus(JS_Incomplete)) {
       DiscardDataSpool(jcr->sd_impl->dcr);
     } else {
       // Note: if commit is OK, the device will remain blocked
-      CommitDataSpool(jcr->sd_impl->dcr);
+      if (!CommitDataSpool(jcr->sd_impl->dcr)) {
+        jcr->setJobStatusWithPriorityCheck(JS_ErrorTerminated);
+        ok = false;
+      }
     }
 
     // Release the device -- and send final Vol info to DIR and unlock it.
-    ReleaseDevice(jcr->sd_impl->dcr);
+    if (!ReleaseDevice(jcr->sd_impl->dcr)) {
+      jcr->setJobStatusWithPriorityCheck(JS_ErrorTerminated);
+      ok = false;
+    }
   } else if (ok) {
     Jmsg(jcr, M_INFO, 0,
          "Because no backup data was received, no device was reserved. As such "

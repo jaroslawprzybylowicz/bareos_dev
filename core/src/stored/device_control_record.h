@@ -197,6 +197,10 @@ class DeviceControlRecord {
   // Methods in block.c
   bool WriteBlockToDevice();
   bool WriteBlockToDev();
+  void EnqueuePendingJobMedia(bool zero,
+                              uint32_t end_file,
+                              uint32_t end_block,
+                              bool reset_current);
 
   enum ReadStatus
   {

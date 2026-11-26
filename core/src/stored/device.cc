@@ -96,6 +96,7 @@ bool FixupDeviceBlockWriteError(DeviceControlRecord* dcr, int retries)
   wait_time = time(NULL);
 
   Dmsg0(100, "=== Enter FixupDeviceBlockWriteError\n");
+  if (dev->HasRingUnrecoverableError()) { return false; }
 
   // If we are blocked at entry, unblock it, and set our own block status
   if (blocked != BST_NOT_BLOCKED) { UnblockDevice(dev); }
@@ -125,10 +126,23 @@ bool FixupDeviceBlockWriteError(DeviceControlRecord* dcr, int retries)
     FreeBlock(dcr->block);
     dcr->block = block;
     dev->Lock();
+    if (dcr->jcr && dcr->jcr->IsJobCanceled() && dev->num_writers > 1) {
+      dev->SetPendingEotMount(true);
+      dev->PrepareRingErrorForReplay(dcr);
+    } else {
+      dev->SetPendingEotMount(false);
+      if (dev->num_writers > 1) {
+        dev->SetRingUnrecoverableError(true);
+        dev->SetAteot();
+        dev->ClearAppend();
+      }
+      dev->DiscardRingBuffer();
+    }
     goto bail_out;
   }
   Dmsg2(050, "MustUnload=%d dev=%s\n", dev->MustUnload(), dev->print_name());
   dev->Lock(); /* lock again */
+  dev->SetPendingEotMount(false);
 
   dev->VolCatInfo.VolCatJobs++; /* increment number of jobs on vol */
   dcr->DirUpdateVolumeInfo(
@@ -149,6 +163,12 @@ bool FixupDeviceBlockWriteError(DeviceControlRecord* dcr, int retries)
           be.bstrerror(dev->dev_errno));
     FreeBlock(dcr->block);
     dcr->block = block;
+    if (dev->num_writers > 1) {
+      dev->SetRingUnrecoverableError(true);
+      dev->SetAteot();
+      dev->ClearAppend();
+    }
+    dev->DiscardRingBuffer();
     goto bail_out;
   }
   FreeBlock(dcr->block);
@@ -168,12 +188,66 @@ bool FixupDeviceBlockWriteError(DeviceControlRecord* dcr, int retries)
   /* Clear NewVol now because DirGetVolumeInfo() already done */
   jcr->sd_impl->dcr->NewVol = false;
   SetNewVolumeParameters(dcr);
+  for (auto mdcr : dev->attached_dcrs) {
+    if (!mdcr || mdcr == dcr || !mdcr->jcr || mdcr->jcr->JobId == 0) {
+      continue;
+    }
+    // Update co-writers in-memory from dev->VolCatInfo without touching
+    // mdcr->jcr->dir_bsock cross-thread (SetNewVolumeParameters would call
+    // mdcr->DirGetVolumeInfo() when mdcr->NewVol is true).
+    mdcr->VolCatInfo = dev->VolCatInfo;
+    mdcr->setVolCatInfo(true);
+    mdcr->NewVol = false;
+    SetNewFileParameters(mdcr);
+    if (mdcr->jcr->sd_impl) { mdcr->jcr->sd_impl->NumWriteVolumes++; }
+  }
 
   jcr->run_time += time(NULL) - wait_time; /* correct run time for mount wait */
+
+  /* Losslessly replay any unacknowledged ring-buffer slots onto the new
+   * volume before writing the caller's overflow block. */
+  if (dev->HasUnreplayedRingData()) {
+    Dmsg0(100, "Replay unacknowledged ring buffer slots to new volume\n");
+    if (!dev->ReplayRingBuffer(dcr)) {
+      if (dcr->jcr && dcr->jcr->IsJobCanceled() && dev->num_writers > 1) {
+        dev->PrepareRingErrorForReplay(dcr);
+        if (dev->CanWrite()) { TerminateWritingVolume(dcr); }
+        goto bail_out;
+      }
+      if (dcr->jcr && dcr->jcr->IsJobCanceled()) {
+        dev->DiscardRingBuffer();
+        goto bail_out;
+      }
+      BErrNo be;
+      Dmsg1(0, T_("Ring buffer replay failed on new volume. ERR=%s\n"),
+            be.bstrerror(dev->dev_errno));
+      TerminateWritingVolume(dcr);
+      if (retries-- <= 0 || !FixupDeviceBlockWriteError(dcr, retries)) {
+        Jmsg2(jcr, M_FATAL, 0,
+              T_("Catastrophic error. Cannot replay ring buffer to device %s. "
+                 "ERR=%s\n"),
+              dev->print_name(), be.bstrerror(dev->dev_errno));
+        if (dev->num_writers > 1) {
+          dev->SetRingUnrecoverableError(true);
+          dev->SetAteot();
+          dev->ClearAppend();
+        }
+        dev->DiscardRingBuffer();
+        goto bail_out;
+      }
+    }
+  }
 
   /* Write overflow block to device */
   Dmsg0(190, "Write overflow block to dev\n");
   if (!dcr->WriteBlockToDev()) {
+    if (dcr->jcr && dcr->jcr->IsJobCanceled() && dev->num_writers > 1) {
+      goto bail_out;
+    }
+    if (dcr->jcr && dcr->jcr->IsJobCanceled()) {
+      dev->DiscardRingBuffer();
+      goto bail_out;
+    }
     BErrNo be;
     Dmsg1(0, T_("WriteBlockToDevice overflow block failed. ERR=%s\n"),
           be.bstrerror(dev->dev_errno));
@@ -195,6 +269,59 @@ bail_out:
   UnblockDevice(dev);
   if (blocked != BST_NOT_BLOCKED) { BlockDevice(dev, blocked); }
   return ok; /* device locked */
+}
+
+bool DrainRingBufferWithEotFixup(DeviceControlRecord* dcr)
+{
+  if (!dcr || !dcr->dev || !dcr->dev->HasRingBuffer()) { return true; }
+  Device* dev = dcr->dev;
+  dev->rLock();
+  if (dev->HasRingUnrecoverableError()) {
+    dev->Unlock();
+    return false;
+  }
+  bool ok = dev->DrainRingBuffer(dcr);
+  if (ok && dev->HasRingUnrecoverableError()) { ok = false; }
+  int retries = 4;
+  while (!ok && retries-- > 0) {
+    if ((dcr->jcr && dcr->jcr->IsJobCanceled())
+        || dev->HasRingUnrecoverableError()) {
+      break;
+    }
+    dev->PrepareRingErrorForReplay(dcr);
+    // Isolate caller's dcr->block from TerminateWritingVolume() /
+    // FixupDeviceBlockWriteError() so an in-progress partial block is never
+    // treated as a failed overflow block.
+    DeviceBlock* saved_block = dcr->block;
+    DeviceBlock* empty_block = new_block(dev);
+    if (saved_block) { empty_block->BlockNumber = saved_block->BlockNumber; }
+    dcr->block = empty_block;
+    if (dev->CanWrite()) { TerminateWritingVolume(dcr); }
+    const bool fixup_ok = FixupDeviceBlockWriteError(dcr);
+    if (saved_block) { saved_block->BlockNumber = dcr->block->BlockNumber; }
+    dcr->block = saved_block;
+    FreeBlock(empty_block);
+    if (!fixup_ok) { break; }
+    ok = dev->DrainRingBuffer(dcr);
+  }
+  if (!ok) {
+    if (dcr->jcr && dcr->jcr->IsJobCanceled()
+        && !dev->HasRingUnrecoverableError() && dev->num_writers > 1) {
+      dev->PrepareRingErrorForReplay(dcr);
+    } else {
+      dev->SetPendingEotMount(false);
+      if (!(dcr->jcr && dcr->jcr->IsJobCanceled()) || dev->num_writers > 1) {
+        dev->SetRingUnrecoverableError(true);
+      }
+      if (dev->num_writers > 1) {
+        dev->SetAteot();
+        dev->ClearAppend();
+      }
+      dev->DiscardRingBuffer();
+    }
+  }
+  dev->Unlock();
+  return ok;
 }
 
 void SetStartVolPosition(DeviceControlRecord* dcr)

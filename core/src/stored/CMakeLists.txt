@@ -77,6 +77,7 @@ target_sources(
           spool.cc
           stored_globals.cc
           stored_conf.cc
+          tape_ring_buf.cc
           vol_mgr.cc
           wait.cc
 )

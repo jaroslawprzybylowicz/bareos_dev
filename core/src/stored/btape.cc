@@ -308,6 +308,12 @@ int main(int margc, char* margv[])
 
   my_config = InitSdConfig(configfile, M_CONFIG_ERROR);
   ParseSdConfig(configfile, M_CONFIG_ERROR);
+  // btape is a synchronous raw-device qualification utility that expects 1:1
+  // WriteBlockToDev() -> physical write() block coordinates.
+  {
+    DeviceResource* dev_res = nullptr;
+    foreach_res (dev_res, R_DEVICE) { dev_res->ring_buffer_size = 0; }
+  }
 
   if (archive_name.empty()) {
     printf(T_("Missing input device. %sNothing done.\n"),

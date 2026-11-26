@@ -23,6 +23,8 @@
 
 #include "lib/parse_conf.h"
 #include "stored/device_resource.h"
+#include "stored/block.h"
+#include "stored/tape_ring_buf.h"
 #include "stored/stored_globals.h"
 #include <fmt/format.h>
 
@@ -89,6 +91,11 @@ DeviceResource::DeviceResource(const DeviceResource& other)
   volume_capacity = other.volume_capacity;
   max_spool_size = other.max_spool_size;
   max_job_spool_size = other.max_job_spool_size;
+  ring_buffer_size = other.ring_buffer_size;
+  ring_buffer_low_watermark = other.ring_buffer_low_watermark;
+  ring_buffer_min_speed = other.ring_buffer_min_speed;
+  ring_buffer_min_speed_threshold = other.ring_buffer_min_speed_threshold;
+  ring_buffer_min_speed_recovery = other.ring_buffer_min_speed_recovery;
 
   if (other.mount_point) { mount_point = strdup(other.mount_point); }
   if (other.mount_command) { mount_command = strdup(other.mount_command); }
@@ -143,6 +150,11 @@ DeviceResource& DeviceResource::operator=(const DeviceResource& rhs)
   volume_capacity = rhs.volume_capacity;
   max_spool_size = rhs.max_spool_size;
   max_job_spool_size = rhs.max_job_spool_size;
+  ring_buffer_size = rhs.ring_buffer_size;
+  ring_buffer_low_watermark = rhs.ring_buffer_low_watermark;
+  ring_buffer_min_speed = rhs.ring_buffer_min_speed;
+  ring_buffer_min_speed_threshold = rhs.ring_buffer_min_speed_threshold;
+  ring_buffer_min_speed_recovery = rhs.ring_buffer_min_speed_recovery;
 
   mount_point = rhs.mount_point;
   mount_command = rhs.mount_command;
@@ -261,6 +273,28 @@ bool DeviceResource::Validate()
   }
 
   to_lower(device_type);
+  if (ring_buffer_size > 0) {
+    if (device_type != DeviceType::B_TAPE_DEV) {
+      Jmsg(nullptr, M_WARNING, 0,
+           T_("Device %s: 'Ring Buffer Size' is only used for DeviceType = "
+              "Tape and will be ignored.\n"),
+           resource_name_);
+    } else {
+      const uint32_t eff_max_blk
+          = std::max<uint32_t>({max_block_size, label_block_size,
+                                static_cast<uint32_t>(DEFAULT_BLOCK_SIZE)});
+      const uint64_t min_ring_bytes = std::max<uint64_t>(
+          256ULL, RingSlotTotalBytes(eff_max_blk) * 2ULL);
+      if (ring_buffer_size < min_ring_bytes) {
+        Jmsg(nullptr, M_ERROR, 0,
+             T_("Device %s: 'Ring Buffer Size' (%" PRIu64
+                " bytes) must be at least %" PRIu64
+                " bytes (2x Maximum Block Size + slot headers).\n"),
+             resource_name_, ring_buffer_size, min_ring_bytes);
+        return false;
+      }
+    }
+  }
   if (device_type == DeviceType::B_TAPE_DEV) {
     return ValidateTapeDevice(*this);
   }

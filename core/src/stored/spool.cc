@@ -309,6 +309,16 @@ static bool DespoolData(DeviceControlRecord* dcr, bool commit)
   /* Add run time, to get current wait time */
   int32_t despool_start = time(NULL) - jcr->run_time;
 
+  // Ensure any prior single-writer ring slots are flushed before this
+  // exclusive BST_DESPOOLING session takes ownership of TapeRingBuf.
+  if (dcr->dev->HasRingBuffer() && dcr->dev->HasActiveRingData()) {
+    EmptyBlock(dcr->block);
+    if (!DrainRingBufferWithEotFixup(dcr)) {
+      jcr->setJobStatus(JS_FatalError);
+      ok = false;
+    }
+  }
+
   SetNewFileParameters(dcr);
 
   while (ok) {
@@ -336,6 +346,21 @@ static bool DespoolData(DeviceControlRecord* dcr, bool commit)
           block->LastIndex);
   }
 
+  if (dcr->dev->HasRingBuffer()) {
+    if (ok && !jcr->IsJobCanceled()) {
+      EmptyBlock(dcr->block);
+      ok = DrainRingBufferWithEotFixup(dcr);
+      if (!ok) { jcr->setJobStatus(JS_FatalError); }
+    } else {
+      // Canceled or failed mid-despool while exclusively owning TapeRingBuf
+      // under BST_DESPOOLING: clear only slots owned by this despooler so a
+      // co-writer's preserved EOT replay slots are never discarded.
+      dcr->dev->rLock();
+      if (dcr->dev->IsRingOwnedBy(dcr)) { dcr->dev->DiscardRingBuffer(); }
+      dcr->dev->Unlock();
+    }
+  }
+
   /* If this Job is incomplete, we need to backup the FileIndex
    *  to the last correctly saved file so that the JobMedia
    *  LastIndex is correct. */
@@ -344,11 +369,17 @@ static bool DespoolData(DeviceControlRecord* dcr, bool commit)
     Dmsg1(100, "======= Set FI=%" PRId32 "\n", dir->get_FileIndex());
   }
 
+  if (!FlushPendingJobMedia(dcr)) {
+    jcr->setJobStatus(JS_FatalError);
+    ok = false;
+  }
+
   if (!dcr->DirCreateJobmediaRecord(false)) {
     Jmsg2(jcr, M_FATAL, 0,
           T_("Could not create JobMedia record for Volume=\"%s\" Job=%s\n"),
           dcr->getVolCatName(), jcr->Job);
     jcr->setJobStatus(JS_FatalError); /* override any Incomplete */
+    ok = false;
   }
   /* Set new file/block parameters for current dcr */
   SetNewFileParameters(dcr);

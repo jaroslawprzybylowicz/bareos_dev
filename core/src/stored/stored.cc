@@ -624,12 +624,18 @@ static
 
   Dmsg1(200, "In TerminateStored() sig=%d\n", sig);
 
+  // Stop ring-buffer workers BEFORE UnloadSdPlugins() clears drive encryption
+  // keys (StopRingBuffer joins the worker without harvesting attached_dcrs).
+  foreach_res (device_resource, R_DEVICE) {
+    Dmsg1(10, "Term device %s\n", device_resource->archive_device_string);
+    if (device_resource->dev) { device_resource->dev->StopRingBuffer(); }
+  }
+
   UnloadSdPlugins();
   FlushCryptoCache();
   FreeVolumeLists();
 
   foreach_res (device_resource, R_DEVICE) {
-    Dmsg1(10, "Term device %s\n", device_resource->archive_device_string);
     if (device_resource->dev) {
       device_resource->dev->ClearVolhdr();
       delete device_resource->dev;

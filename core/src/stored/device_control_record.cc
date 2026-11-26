@@ -22,11 +22,37 @@
 */
 
 #include "include/bareos.h"
+#include "include/jcr.h"
 #include "stored/device_control_record.h"
 #include "stored/dev.h"
+#include "stored/stored_jcr_impl.h"
 
 namespace storagedaemon {
 
 void DeviceControlRecord::dblock(int why) { dev->dblock(why); }
+
+void DeviceControlRecord::EnqueuePendingJobMedia(bool zero,
+                                                 uint32_t end_file,
+                                                 uint32_t end_block,
+                                                 bool reset_current)
+{
+  if (!jcr || !jcr->sd_impl) { return; }
+  std::lock_guard<std::mutex> jl(jcr->sd_impl->jobmedia_mutex);
+  PendingJobMedia pm{};
+  pm.zero = zero;
+  pm.vol_media_id = VolMediaId;
+  pm.first_index = VolFirstIndex;
+  pm.last_index = VolLastIndex;
+  pm.start_file = StartFile;
+  pm.end_file = end_file;
+  pm.start_block = StartBlock;
+  pm.end_block = end_block;
+  jcr->sd_impl->pending_jobmedia.push_back(pm);
+  if (reset_current) {
+    VolFirstIndex = 0;
+    VolLastIndex = 0;
+    WroteVol = false;
+  }
+}
 
 }  // namespace storagedaemon

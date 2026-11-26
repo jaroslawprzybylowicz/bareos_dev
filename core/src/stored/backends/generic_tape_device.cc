@@ -33,15 +33,25 @@
 #  include <unistd.h>
 #endif
 
+#include <algorithm>
+#include <cstring>
+
 #include "include/fcntl_def.h"
 #include "include/bareos.h"
+#include "stored/block.h"
+#include "stored/crc32/crc32.h"
 #include "stored/device_control_record.h"
+#include "stored/device.h"
 #include "stored/stored.h"
+#include "stored/stored_jcr_impl.h"
 #include "generic_tape_device.h"
 #include "stored/autochanger.h"
 #include "lib/scsi_lli.h"
 #include "lib/berrno.h"
+#include "lib/edit.h"
+#include "lib/serial.h"
 #include "lib/util.h"
+#include "include/jcr.h"
 
 namespace storagedaemon {
 
@@ -302,6 +312,14 @@ bool generic_tape_device::offline()
 {
   mtop mt_com{};
 
+  if (m_ring_buf && m_ring_buf->IsRunning()) {
+    if (CanWrite()) {
+      if (!DrainRingBuffer(nullptr)) { DiscardRingBuffer(); }
+    } else {
+      DiscardRingBuffer();
+    }
+  }
+
   // Remove EOF/EOT flags.
   ClearBit(ST_APPENDREADY, state);
   ClearBit(ST_READREADY, state);
@@ -334,11 +352,11 @@ bool generic_tape_device::offline()
  * Returns: true on success
  *          false on failure
  */
-bool generic_tape_device::weof(int num)
+bool generic_tape_device::raw_weof(int num)
 {
   mtop mt_com{};
   int status;
-  Dmsg1(129, "=== weof_dev=%s\n", prt_name);
+  Dmsg1(129, "=== raw_weof_dev=%s\n", prt_name);
 
   if (!IsOpen()) {
     dev_errno = EBADF;
@@ -363,6 +381,9 @@ bool generic_tape_device::weof(int num)
     block_num = 0;
     file += num;
     file_addr = 0;
+    if (m_ring_buf && m_ring_buf->IsInitialized()) {
+      m_ring_buf->SetInitialPosition(file, block_num);
+    }
   } else {
     BErrNo be;
 
@@ -374,6 +395,14 @@ bool generic_tape_device::weof(int num)
   }
 
   return status == 0;
+}
+
+bool generic_tape_device::weof(int num)
+{
+  if (m_ring_buf && m_ring_buf->IsInitialized()) {
+    if (!DrainRingBuffer(nullptr)) { return false; }
+  }
+  return raw_weof(num);
 }
 
 /**
@@ -1358,9 +1387,394 @@ ssize_t generic_tape_device::d_read(int t_fd, void* buffer, size_t count)
   return ::read(t_fd, buffer, count);
 }
 
-ssize_t generic_tape_device::d_write(int t_fd, const void* buffer, size_t count)
+ssize_t generic_tape_device::raw_d_write(int t_fd,
+                                         const void* buffer,
+                                         size_t count)
 {
   return ::write(t_fd, buffer, count);
+}
+
+ssize_t generic_tape_device::d_write(int t_fd, const void* buffer, size_t count)
+{
+  return raw_d_write(t_fd, buffer, count);
+}
+
+bool generic_tape_device::IsDcrAttached(
+    const DeviceControlRecord* candidate) const
+{
+  if (!candidate) { return false; }
+  return std::find(attached_dcrs.begin(), attached_dcrs.end(), candidate)
+         != attached_dcrs.end();
+}
+
+bool generic_tape_device::EnsureRingBufReady()
+{
+  if (ring_buffer_size == 0) {
+    dev_errno = EINVAL;
+    return false;
+  }
+  if (!m_ring_buf) {
+    auto rb = std::make_unique<TapeRingBuf>();
+    RingBufConfig cfg{};
+    cfg.capacity_bytes = ring_buffer_size;
+    cfg.low_watermark_pct = ring_buffer_low_watermark;
+    cfg.min_speed_bytes_per_sec = ring_buffer_min_speed;
+    cfg.min_speed_threshold_sec = static_cast<uint32_t>(
+        std::max<utime_t>(0, ring_buffer_min_speed_threshold));
+    cfg.min_speed_recovery_sec = static_cast<uint32_t>(
+        std::max<utime_t>(0, ring_buffer_min_speed_recovery));
+
+    RingBufIoOps ops{};
+    ops.write_fn = [this](const void* buf, size_t len) -> ssize_t {
+      int retry = 0;
+      ssize_t st = 0;
+      do {
+        if (retry > 0 && st == -1 && errno == EBUSY) { Bmicrosleep(5, 0); }
+        st = raw_d_write(fd, buf, len);
+      } while (st == -1 && errno == EBUSY && retry++ < 3);
+      return st;
+    };
+    ops.weof_fn = [this](int count) -> int {
+      mtop mt_com{};
+      mt_com.mt_op = MTWEOF;
+      mt_com.mt_count = count;
+      if (d_ioctl(fd, MTIOCTOP, reinterpret_cast<char*>(&mt_com)) < 0) {
+        int saved = errno;
+        errno = saved != 0 ? saved : EIO;
+        return -1;
+      }
+      return 0;
+    };
+    ops.commit_slot_fn
+        = [this](const RingSlotHeader& hdr) { CommitRingSlot(hdr); };
+    ops.replay_transform_fn = [this](uint8_t* payload, uint32_t payload_len,
+                                     RingSlotHeader& hdr) -> bool {
+      return RenumberBlockHeaderForReplay(payload, payload_len, hdr);
+    };
+
+    if (!rb->Init(cfg, std::move(ops))) {
+      dev_errno = EINVAL;
+      return false;
+    }
+    m_ring_buf = std::move(rb);
+    m_ring_buf_ptr.store(m_ring_buf.get(), std::memory_order_release);
+  }
+
+  if (!m_ring_buf->IsRunning() && !m_ring_buf->HasError()
+      && !m_ring_buf->HasUnreplayedData()) {
+    m_ring_buf->SetInitialPosition(file, block_num);
+    if (!m_ring_buf->Start()) {
+      dev_errno = EIO;
+      return false;
+    }
+    return true;
+  }
+  if (!m_ring_buf->IsRunning()) {
+    dev_errno = m_ring_buf->GetErrorErrno();
+    if (dev_errno == 0) { dev_errno = ENOSPC; }
+    return false;
+  }
+  return true;
+}
+
+void generic_tape_device::CommitRingSlot(const RingSlotHeader& hdr)
+{
+  DeviceControlRecord* slot_dcr = static_cast<DeviceControlRecord*>(hdr.dcr);
+  const bool dcr_valid
+      = IsDcrAttached(slot_dcr)
+        && (hdr.jcr_id == 0u
+            || (slot_dcr->jcr && slot_dcr->jcr->JobId == hdr.jcr_id));
+
+  if (hdr.type == RingSlotType::kData) {
+    const uint32_t wlen = hdr.payload_len;
+    DevWriteBytes += wlen;
+    DevWriteTime += static_cast<btime_t>(hdr.write_time_us);
+    VolCatInfo.VolWriteTime += static_cast<btime_t>(hdr.write_time_us);
+    VolCatInfo.VolCatWrites++;
+    VolCatInfo.VolCatBytes += wlen;
+    VolCatInfo.VolCatBlocks++;
+
+    file = hdr.written_file;
+    block_num = hdr.written_block_num;
+    EndFile = file;
+    EndBlock = block_num;
+    LastBlock = hdr.block_num_hint;
+
+    if (dcr_valid) {
+      slot_dcr->VolMediaId = VolCatInfo.VolMediaId;
+      if (slot_dcr->VolFirstIndex == 0 && hdr.first_index > 0) {
+        slot_dcr->WroteVol = true;
+        slot_dcr->VolFirstIndex = hdr.first_index;
+        slot_dcr->StartFile = file;
+        slot_dcr->StartBlock = block_num;
+
+        slot_dcr->EnqueuePendingJobMedia(true, file, block_num, false);
+      }
+      if (hdr.last_index > 0) { slot_dcr->VolLastIndex = hdr.last_index; }
+      slot_dcr->EndFile = EndFile;
+      slot_dcr->EndBlock = EndBlock;
+      slot_dcr->WroteVol = true;
+    }
+
+    block_num++;
+    file_addr += wlen;
+  } else if (hdr.type == RingSlotType::kWeof) {
+    if (hdr.flags & kRingSlotFlagFromMaxFileSize) {
+      for (auto* mdcr : attached_dcrs) {
+        if (!mdcr || !mdcr->jcr || mdcr->jcr->JobId == 0) { continue; }
+        if (!mdcr->WroteVol) { continue; }
+        mdcr->EnqueuePendingJobMedia(false, mdcr->EndFile, mdcr->EndBlock,
+                                     false);
+        mdcr->WroteVol = false;
+      }
+    }
+
+    file = hdr.written_file;
+    block_num = 0;
+    file_addr = 0;
+    VolCatInfo.VolCatFiles = file;
+    if (m_harvest_caller_dcr) {
+      m_harvest_caller_dcr->DirUpdateVolumeInfo(is_labeloperation::False);
+    }
+
+    if (hdr.flags & kRingSlotFlagFromMaxFileSize) {
+      for (auto* mdcr : attached_dcrs) {
+        if (!mdcr || !mdcr->jcr || mdcr->jcr->JobId == 0) { continue; }
+        SetNewFileParameters(mdcr);
+      }
+    }
+  }
+}
+
+bool generic_tape_device::RenumberBlockHeaderForReplay(uint8_t* payload,
+                                                       uint32_t payload_len,
+                                                       RingSlotHeader& hdr)
+{
+  if (!payload || payload_len < BLKHDR2_LENGTH) { return false; }
+
+  const uint32_t new_blk_num = m_replay_next_block_num++;
+  hdr.block_num_hint = new_blk_num;
+
+  // BB02 layout: [0..3] CheckSum, [4..7] block_len, [8..11] BlockNumber
+  uint32_t block_len = 0;
+  {
+    ser_declare;
+    UnserBegin(reinterpret_cast<char*>(payload + kBlkHdrLenOffset), 4);
+    unser_uint32(block_len);
+  }
+  if (block_len < BLKHDR_CS_LENGTH || block_len > payload_len) {
+    block_len = payload_len;
+  }
+
+  {
+    ser_declare;
+    SerBegin(reinterpret_cast<char*>(payload + kBlkHdrNumOffset), 4);
+    ser_uint32(new_blk_num);
+  }
+
+  uint32_t checksum = 0;
+  if (DoChecksum()) {
+    checksum
+        = crc32_fast(payload + BLKHDR_CS_LENGTH, block_len - BLKHDR_CS_LENGTH);
+  }
+  {
+    ser_declare;
+    SerBegin(reinterpret_cast<char*>(payload), 4);
+    ser_uint32(checksum);
+  }
+  return true;
+}
+
+bool generic_tape_device::EnqueueRingBlock(DeviceControlRecord* dcr,
+                                           DeviceBlock* block,
+                                           uint32_t wlen)
+{
+  if (!EnsureRingBufReady()) { return false; }
+
+  m_harvest_caller_dcr = dcr;
+  m_ring_buf->Harvest();
+  m_harvest_caller_dcr = nullptr;
+  if (dcr && !FlushPendingJobMedia(dcr)) {
+    dev_errno = EIO;
+    return false;
+  }
+
+  if (m_ring_buf->GetStats().used_bytes == 0) {
+    m_ring_buf->SetInitialPosition(file, block_num);
+  }
+
+  RingSlotHeader meta{};
+  meta.type = RingSlotType::kData;
+  meta.payload_len = wlen;
+  meta.binbuf = block->binbuf;
+  meta.first_index = block->FirstIndex;
+  meta.last_index = block->LastIndex;
+  meta.block_num_hint = block->BlockNumber;
+  meta.jcr_id = (dcr && dcr->jcr) ? dcr->jcr->JobId : 0u;
+  meta.dcr = dcr;
+
+  m_harvest_caller_dcr = dcr;
+  errno = 0;
+  const bool ok = m_ring_buf->EnqueueBlock(block->buf, wlen, meta);
+  const int saved_errno = errno;
+  m_harvest_caller_dcr = nullptr;
+  const bool flush_ok = dcr ? FlushPendingJobMedia(dcr) : true;
+
+  if (ok) {
+    m_ring_owner_dcr = dcr;
+    block->BlockNumber++;
+    file_size += wlen;
+    EmptyBlock(block);
+    if (!flush_ok) {
+      dev_errno = EIO;
+      return false;
+    }
+  } else {
+    dev_errno = m_ring_buf->GetErrorErrno();
+    if (dev_errno == 0) {
+      dev_errno = (saved_errno == EINVAL) ? EINVAL : ENOSPC;
+    }
+  }
+  return ok;
+}
+
+bool generic_tape_device::EnqueueRingWeof(DeviceControlRecord* dcr,
+                                          int count,
+                                          bool from_max_file_size)
+{
+  if (!EnsureRingBufReady()) { return false; }
+
+  if (m_ring_buf->GetStats().used_bytes == 0) {
+    m_ring_buf->SetInitialPosition(file, block_num);
+  }
+
+  RingSlotHeader meta{};
+  meta.type = RingSlotType::kWeof;
+  meta.flags = from_max_file_size ? kRingSlotFlagFromMaxFileSize : 0u;
+  meta.jcr_id = (dcr && dcr->jcr) ? dcr->jcr->JobId : 0u;
+  meta.dcr = dcr;
+
+  m_harvest_caller_dcr = dcr;
+  errno = 0;
+  const bool ok = m_ring_buf->EnqueueWeof(count, meta);
+  const int saved_errno = errno;
+  m_harvest_caller_dcr = nullptr;
+  const bool flush_ok = dcr ? FlushPendingJobMedia(dcr) : true;
+
+  if (!ok) {
+    dev_errno = m_ring_buf->GetErrorErrno();
+    if (dev_errno == 0) {
+      dev_errno = (saved_errno == EINVAL) ? EINVAL : ENOSPC;
+    }
+    return false;
+  }
+  m_ring_owner_dcr = dcr;
+  if (!flush_ok) {
+    dev_errno = EIO;
+    return false;
+  }
+  return true;
+}
+
+bool generic_tape_device::DrainRingBuffer(DeviceControlRecord* dcr)
+{
+  if (!m_ring_buf || !m_ring_buf->IsInitialized()) { return true; }
+  m_harvest_caller_dcr = dcr;
+  const bool ok = m_ring_buf->Drain();
+  m_harvest_caller_dcr = nullptr;
+  const bool flush_ok = dcr ? FlushPendingJobMedia(dcr) : true;
+  if (!ok) {
+    dev_errno = m_ring_buf->GetErrorErrno();
+    if (dev_errno == 0) { dev_errno = ENOSPC; }
+    return false;
+  }
+  m_ring_owner_dcr = nullptr;
+  if (!flush_ok) {
+    dev_errno = EIO;
+    return false;
+  }
+  return true;
+}
+
+bool generic_tape_device::PrepareRingErrorForReplay(DeviceControlRecord* dcr)
+{
+  if (!m_ring_buf || !m_ring_buf->IsInitialized()) { return true; }
+  int err = 0;
+  m_harvest_caller_dcr = dcr;
+  const bool ok = m_ring_buf->PrepareErrorForReplay(&err);
+  m_harvest_caller_dcr = nullptr;
+  if (dcr) { FlushPendingJobMedia(dcr); }
+  if (err != 0) { dev_errno = err; }
+  return ok;
+}
+
+bool generic_tape_device::ReplayRingBuffer(DeviceControlRecord* dcr)
+{
+  if (!m_ring_buf || !m_ring_buf->IsInitialized()
+      || !m_ring_buf->HasUnreplayedData()) {
+    return true;
+  }
+
+  m_ring_buf->SetInitialPosition(file, block_num);
+  m_replay_next_block_num = block_num;
+
+  uint32_t replayed = 0;
+  int err = 0;
+  m_harvest_caller_dcr = dcr;
+  const bool ok = m_ring_buf->Replay(&replayed, &err);
+  m_harvest_caller_dcr = nullptr;
+  const bool flush_ok = dcr ? FlushPendingJobMedia(dcr) : true;
+
+  if (ok) {
+    m_ring_owner_dcr = nullptr;
+    if (dcr && dcr->block) {
+      dcr->block->BlockNumber = m_replay_next_block_num;
+    }
+    file_size = file_addr;
+    if (!flush_ok) {
+      dev_errno = EIO;
+      return false;
+    }
+  } else {
+    dev_errno = err != 0 ? err : ENOSPC;
+  }
+  return ok;
+}
+
+void generic_tape_device::DiscardRingBuffer()
+{
+  if (m_ring_buf && m_ring_buf->IsInitialized()) {
+    m_ring_buf->DiscardUnreplayed();
+  }
+  m_ring_owner_dcr = nullptr;
+}
+
+void generic_tape_device::StopRingBuffer()
+{
+  if (m_ring_buf && m_ring_buf->IsInitialized()) { m_ring_buf->Stop(); }
+  m_ring_owner_dcr = nullptr;
+}
+
+void generic_tape_device::FormatRingBufferStatus(PoolMem& msg) const
+{
+  const TapeRingBuf* rb = m_ring_buf_ptr.load(std::memory_order_acquire);
+  if (!rb || !rb->IsInitialized()) { return; }
+  const RingBufStats st = rb->GetStats();
+  char b1[50], b2[50], b3[50], b4[50];
+  const double fill_pct
+      = 100.0 * RingFillRatio(st.capacity_bytes, st.used_bytes, 0);
+  Mmsg(msg,
+       T_("    Ring Buffer: state=%s fill=%.1f%% (%s/%s) high_water=%s "
+          "blocks_enq=%" PRIu64 " written=%" PRIu64 " replayed=%" PRIu64
+          " weof_written=%" PRIu64 " underruns=%" PRIu64 " speed=%s/s\n"),
+       RingWorkerStateToString(st.worker_state), fill_pct,
+       edit_uint64_with_suffix(st.used_bytes, b1),
+       edit_uint64_with_suffix(st.capacity_bytes, b2),
+       edit_uint64_with_suffix(st.high_water_bytes, b3),
+       st.total_enqueued_blocks, st.total_written_blocks,
+       st.total_replayed_blocks, st.total_written_weofs, st.underrun_count,
+       edit_uint64_with_suffix(
+           static_cast<uint64_t>(st.last_speed_bytes_per_sec), b4));
 }
 
 int generic_tape_device::d_close(int t_fd) { return ::close(t_fd); }

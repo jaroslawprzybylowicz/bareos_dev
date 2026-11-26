@@ -38,6 +38,7 @@
 #include "stored/label.h"
 #include "stored/socket_server.h"
 #include "stored/spool.h"
+#include "stored/stored_jcr_impl.h"
 #include "lib/berrno.h"
 #include "lib/edit.h"
 #include "include/jcr.h"
@@ -45,7 +46,6 @@
 
 namespace storagedaemon {
 
-static bool TerminateWritingVolume(DeviceControlRecord* dcr);
 static bool DoNewFileBookkeeping(DeviceControlRecord* dcr);
 static void RereadLastBlock(DeviceControlRecord* dcr);
 
@@ -437,24 +437,85 @@ static void RereadLastBlock(DeviceControlRecord* dcr)
  * If this routine is called, we do our bookkeeping and
  * then assure that the volume will not be written any more.
  */
-static bool TerminateWritingVolume(DeviceControlRecord* dcr)
+bool FlushPendingJobMedia(DeviceControlRecord* dcr)
+{
+  if (!dcr || !dcr->jcr || !dcr->jcr->sd_impl) { return true; }
+  std::vector<PendingJobMedia> batch;
+  {
+    std::lock_guard<std::mutex> lock(dcr->jcr->sd_impl->jobmedia_mutex);
+    if (dcr->jcr->sd_impl->pending_jobmedia.empty()) { return true; }
+    batch.swap(dcr->jcr->sd_impl->pending_jobmedia);
+  }
+
+  bool ok = true;
+  const int64_t saved_media_id = dcr->VolMediaId;
+  const uint32_t saved_first = dcr->VolFirstIndex;
+  const uint32_t saved_last = dcr->VolLastIndex;
+  const uint32_t saved_sf = dcr->StartFile;
+  const uint32_t saved_ef = dcr->EndFile;
+  const uint32_t saved_sb = dcr->StartBlock;
+  const uint32_t saved_eb = dcr->EndBlock;
+  const bool saved_wrote = dcr->WroteVol;
+
+  for (const auto& pm : batch) {
+    dcr->VolMediaId = pm.vol_media_id;
+    dcr->VolFirstIndex = pm.first_index;
+    dcr->VolLastIndex = pm.last_index;
+    dcr->StartFile = pm.start_file;
+    dcr->EndFile = pm.end_file;
+    dcr->StartBlock = pm.start_block;
+    dcr->EndBlock = pm.end_block;
+    dcr->WroteVol = true;
+    if (!dcr->DirCreateJobmediaRecord(pm.zero) && !pm.zero) {
+      Jmsg2(dcr->jcr, M_FATAL, 0,
+            T_("Could not create JobMedia record for Volume=\"%s\" Job=%s\n"),
+            dcr->getVolCatName(), dcr->jcr->Job);
+      dcr->jcr->setJobStatusWithPriorityCheck(JS_ErrorTerminated);
+      ok = false;
+    }
+  }
+
+  dcr->VolMediaId = saved_media_id;
+  dcr->VolFirstIndex = saved_first;
+  dcr->VolLastIndex = saved_last;
+  dcr->StartFile = saved_sf;
+  dcr->EndFile = saved_ef;
+  dcr->StartBlock = saved_sb;
+  dcr->EndBlock = saved_eb;
+  dcr->WroteVol = saved_wrote;
+  return ok;
+}
+
+bool TerminateWritingVolume(DeviceControlRecord* dcr)
 {
   Device* dev = dcr->dev;
   bool ok = true;
 
-  /* Create a JobMedia record to indicated end of tape */
+  /* Create JobMedia records for all attached writers on this volume so
+   * multi-writer EOT replay onto the next volume never overwrites VolMediaId
+   * before flushing Volume 1's JobMedia row. For co-writers (mdcr != dcr),
+   * queue a PendingJobMedia record instead of touching their dir_bsock
+   * cross-thread. */
   dev->VolCatInfo.VolCatFiles = dev->file;
-  if (!dcr->DirCreateJobmediaRecord(false)) {
-    Dmsg0(50, "Error from create JobMedia\n");
-    dev->dev_errno = EIO;
-    Mmsg2(dev->errmsg,
-          T_("Could not create JobMedia record for Volume=\"%s\" Job=%s\n"),
-          dcr->getVolCatName(), dcr->jcr->Job);
-    Jmsg(dcr->jcr, M_FATAL, 0, "%s", dev->errmsg);
-    ok = false;
+  for (auto* mdcr : dev->attached_dcrs) {
+    if (!mdcr || !mdcr->jcr || mdcr->jcr->JobId == 0) { continue; }
+    if (mdcr == dcr) {
+      if (!FlushPendingJobMedia(mdcr)) { ok = false; }
+      if (!mdcr->DirCreateJobmediaRecord(false)) {
+        Dmsg0(50, "Error from create JobMedia\n");
+        dev->dev_errno = EIO;
+        Mmsg2(dev->errmsg,
+              T_("Could not create JobMedia record for Volume=\"%s\" Job=%s\n"),
+              mdcr->getVolCatName(), mdcr->jcr->Job);
+        Jmsg(mdcr->jcr, M_FATAL, 0, "%s", dev->errmsg);
+        ok = false;
+      }
+    } else if (mdcr->WroteVol) {
+      mdcr->EnqueuePendingJobMedia(false, mdcr->EndFile, mdcr->EndBlock, true);
+    }
   }
   dcr->block->write_failed = true;
-  if (!dev->weof(1)) { /* end the tape */
+  if (!dev->raw_weof(1)) { /* end the tape */
     dev->VolCatInfo.VolCatErrors++;
     Jmsg(
         dcr->jcr, M_ERROR, 0,
@@ -480,15 +541,19 @@ static bool TerminateWritingVolume(DeviceControlRecord* dcr)
         ok ? "OK" : "ERROR");
 
   /* Walk through all attached dcrs setting flag to call
-   * SetNewFileParameters() when that dcr is next used. */
-  for (auto mdcr : dev->attached_dcrs) {
-    if (mdcr->jcr->JobId == 0) { continue; }
-    mdcr->NewFile = true; /* set reminder to do set_new_file_params */
+   * SetNewFileParameters() when that dcr is next used. When a ring buffer is
+   * active, PendingJobMedia was already queued for co-writers above and
+   * FixupDeviceBlockWriteError() resets their volume/file parameters. */
+  if (!dev->HasRingBuffer()) {
+    for (auto mdcr : dev->attached_dcrs) {
+      if (mdcr->jcr->JobId == 0) { continue; }
+      mdcr->NewFile = true; /* set reminder to do set_new_file_params */
+    }
   }
   // Set new file/block parameters for current dcr
   SetNewFileParameters(dcr);
 
-  if (ok && dev->HasCap(CAP_TWOEOF) && !dev->weof(1)) { /* end the tape */
+  if (ok && dev->HasCap(CAP_TWOEOF) && !dev->raw_weof(1)) { /* end the tape */
     dev->VolCatInfo.VolCatErrors++;
     // This may not be fatal since we already wrote an EOF
     Jmsg(dcr->jcr, M_ERROR, 0, "%s", dev->errmsg);
@@ -496,6 +561,7 @@ static bool TerminateWritingVolume(DeviceControlRecord* dcr)
   }
 
   dev->SetAteot(); /* no more writing this tape */
+  if (dev->num_writers > 1) { dev->SetPendingEotMount(true); }
   Dmsg1(50, "*** Leave TerminateWritingVolume -- %s\n", ok ? "OK" : "ERROR");
   return ok;
 }
@@ -509,6 +575,14 @@ static bool DoNewFileBookkeeping(DeviceControlRecord* dcr)
 {
   Device* dev = dcr->dev;
   JobControlRecord* jcr = dcr->jcr;
+
+  // Flush any queued PendingJobMedia before creating the current file record
+  if (!FlushPendingJobMedia(dcr)) {
+    dev->dev_errno = EIO;
+    TerminateWritingVolume(dcr);
+    dev->dev_errno = EIO;
+    return false;
+  }
 
   // Create a JobMedia record so restore can seek
   if (!dcr->DirCreateJobmediaRecord(false)) {
@@ -586,6 +660,22 @@ bool DeviceControlRecord::WriteBlockToDev()
   }
 
   /* DumpBlock(block, "before write"); */
+  if (dev->HasRingUnrecoverableError()) {
+    dev->dev_errno = EIO;
+    Jmsg1(jcr, M_FATAL, 0,
+          T_("Cannot write block after unrecoverable device/ring error. "
+             "dev=%s\n"),
+          dev->print_name());
+    return false;
+  }
+  if (dev->HasPendingEotMount()
+      || (dev->AtWeot() && dev->HasUnreplayedRingData())) {
+    // A prior co-writer hit EOT and exited/canceled before mounting the next
+    // volume; return false (ENOSPC) so WriteBlockToDevice() mounts the next
+    // volume and replays any pending ring blocks.
+    dev->dev_errno = ENOSPC;
+    return false;
+  }
   if (dev->AtWeot()) {
     Dmsg0(100, "return WriteBlockToDev with ST_WEOT\n");
     dev->dev_errno = ENOSPC;
@@ -649,13 +739,15 @@ bool DeviceControlRecord::WriteBlockToDev()
 
   checksum = SerBlockHeader(block, dev->DoChecksum());
 
-  // Limit maximum Volume size to value specified by user
+  // Limit maximum Volume size to value specified by user (including buffered
+  // in-flight ring bytes so MaximumVolumeBytes does not overshoot).
+  const uint64_t effective_vol_bytes = dev->VolCatInfo.VolCatBytes
+                                       + dev->RingBufferedPayloadBytes()
+                                       + block->binbuf;
   hit_max1 = (dev->max_volume_size > 0)
-             && ((dev->VolCatInfo.VolCatBytes + block->binbuf))
-                    >= dev->max_volume_size;
+             && (effective_vol_bytes >= dev->max_volume_size);
   hit_max2 = (dev->VolCatInfo.VolCatMaxBytes > 0)
-             && ((dev->VolCatInfo.VolCatBytes + block->binbuf))
-                    >= dev->VolCatInfo.VolCatMaxBytes;
+             && (effective_vol_bytes >= dev->VolCatInfo.VolCatMaxBytes);
 
   if (hit_max1 || hit_max2) {
     char ed1[50];
@@ -670,6 +762,11 @@ bool DeviceControlRecord::WriteBlockToDev()
     Jmsg(jcr, M_INFO, 0,
          T_("User defined maximum volume capacity %s exceeded on device %s.\n"),
          edit_uint64_with_commas(max_cap, ed1), dev->print_name());
+    if (dev->HasRingBuffer()) {
+      if (!dev->DrainRingBuffer(dcr)) {
+        dev->PrepareRingErrorForReplay(dcr);
+      }
+    }
     TerminateWritingVolume(dcr);
     RereadLastBlock(dcr); /* DEBUG */
     dev->dev_errno = ENOSPC;
@@ -678,26 +775,116 @@ bool DeviceControlRecord::WriteBlockToDev()
   }
 
   // Limit maximum File size on volume to user specified value
-  if ((dev->max_file_size > 0)
+  // Never route BB02 volume label blocks (PRE_LABEL / VOL_LABEL, at file 0 or
+  // file 1 under ANSI/IBM labels) through the async ring buffer: Block 0/label
+  // must always be written synchronously to tape.
+  // Option 2B: use TapeRingBuf only for single-stream tape writing
+  // (num_writers <= 1 or exclusive BST_DESPOOLING despooler) when the block
+  // fits ring_buffer_size; fall back to stock synchronous writes if 2+
+  // unspooled writers interleave concurrently or a Pool blocksize exceeds the
+  // configured ring buffer.
+  static_assert(PRE_LABEL == -1 && VOL_LABEL == -2);
+  const bool is_vol_label = IsBb02VolumeLabelBlock(
+      {reinterpret_cast<const uint8_t*>(block->buf), wlen});
+  const bool ansi_labels = dev->UsesAnsiIbmLabels(dcr);
+  const bool single_stream = (dev->num_writers <= 1) || dcr->despooling;
+  const bool use_ring
+      = dev->HasRingBuffer() && dev->IsTape() && !is_vol_label
+        && single_stream && dev->CanEnqueueRingPayload(wlen);
+
+  // If transitioning from ring-buffered single-stream to synchronous writes,
+  // drain any previously enqueued ring slots first so block order on tape is
+  // strictly preserved.
+  if (!use_ring && !is_vol_label && dev->HasActiveRingData()) {
+    if (!dev->DrainRingBuffer(dcr)) {
+      dev->PrepareRingErrorForReplay(dcr);
+      if (dev->CanWrite()) { TerminateWritingVolume(dcr); }
+      RereadLastBlock(dcr);
+      if (dev->dev_errno == 0) { dev->dev_errno = ENOSPC; }
+      return false;
+    }
+  }
+
+  if ((dev->max_file_size > 0) && (dev->file_size > 0)
       && (dev->file_size + block->binbuf) >= dev->max_file_size) {
     dev->file_size = 0; /* reset file size */
 
-    if (!dev->weof(1)) { /* write eof */
-      Dmsg0(50, "WEOF error in max file size.\n");
-      Jmsg(jcr, M_FATAL, 0, T_("Unable to write EOF. ERR=%s\n"),
-           dev->bstrerror());
-      TerminateWritingVolume(dcr);
-      dev->dev_errno = ENOSPC;
-      return false;
-    }
-    if (!WriteAnsiIbmLabels(dcr, ANSI_EOF_LABEL, dev->VolHdr.VolumeName)) {
-      return false;
-    }
+    if (use_ring && !ansi_labels) {
+      if (!dev->EnqueueRingWeof(dcr, 1, true)) {
+        if (dev->dev_errno == EINVAL) {
+          Jmsg1(jcr, M_FATAL, 0,
+                T_("Unrecoverable ring buffer WEOF error on %s.\n"),
+                dev->print_name());
+          dev->DiscardRingBuffer();
+          return false;
+        }
+        dev->PrepareRingErrorForReplay(dcr);
+        if (jcr->IsJobCanceled()) {
+          if (dev->num_writers > 1 && dev->CanWrite()) {
+            TerminateWritingVolume(dcr);
+          }
+          return false;
+        }
+        TerminateWritingVolume(dcr);
+        RereadLastBlock(dcr);
+        if (dev->dev_errno == 0) { dev->dev_errno = ENOSPC; }
+        return false;
+      }
+    } else {
+      if (use_ring && !dev->DrainRingBuffer(dcr)) {
+        dev->PrepareRingErrorForReplay(dcr);
+        if (jcr->IsJobCanceled()) {
+          if (dev->num_writers > 1 && dev->CanWrite()) {
+            TerminateWritingVolume(dcr);
+          }
+          return false;
+        }
+        TerminateWritingVolume(dcr);
+        RereadLastBlock(dcr);
+        if (dev->dev_errno == 0) { dev->dev_errno = ENOSPC; }
+        return false;
+      }
+      if (!(use_ring ? dev->raw_weof(1) : dev->weof(1))) { /* write eof */
+        Dmsg0(50, "WEOF error in max file size.\n");
+        Jmsg(jcr, M_FATAL, 0, T_("Unable to write EOF. ERR=%s\n"),
+             dev->bstrerror());
+        TerminateWritingVolume(dcr);
+        dev->dev_errno = ENOSPC;
+        return false;
+      }
+      if (!WriteAnsiIbmLabels(dcr, ANSI_EOF_LABEL, dev->VolHdr.VolumeName)) {
+        return false;
+      }
 
-    if (!DoNewFileBookkeeping(dcr)) {
-      // Error message already sent
+      if (!DoNewFileBookkeeping(dcr)) {
+        // Error message already sent
+        return false;
+      }
+    }
+  }
+
+  if (use_ring) {
+    if (!dev->EnqueueRingBlock(dcr, block, wlen)) {
+      if (dev->dev_errno == EINVAL) {
+        Jmsg1(jcr, M_FATAL, 0,
+              T_("Unrecoverable ring buffer enqueue error on %s.\n"),
+              dev->print_name());
+        dev->DiscardRingBuffer();
+        return false;
+      }
+      dev->PrepareRingErrorForReplay(dcr);
+      if (jcr->IsJobCanceled()) {
+        if (dev->num_writers > 1 && dev->CanWrite()) {
+          TerminateWritingVolume(dcr);
+        }
+        return false;
+      }
+      ok = TerminateWritingVolume(dcr);
+      if (!ok && !forge_on) { return false; }
+      if (ok) { RereadLastBlock(dcr); }
       return false;
     }
+    return true;
   }
 
   dev->VolCatInfo.VolCatWrites++;
@@ -880,6 +1067,12 @@ bool DeviceControlRecord::WriteBlockToDevice()
   if (!dcr->IsDevLocked()) { /* device already locked? */
     // Note, do not change this to dcr->r_dlock
     dev->rLock(); /* no, lock it */
+  }
+
+  if (!FlushPendingJobMedia(dcr)) {
+    dev->dev_errno = EIO;
+    status = false;
+    goto bail_out;
   }
 
   /* If a new volume has been mounted since our last write

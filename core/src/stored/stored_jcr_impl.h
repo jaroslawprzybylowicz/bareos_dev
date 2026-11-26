@@ -24,6 +24,9 @@
 #ifndef BAREOS_STORED_STORED_JCR_IMPL_H_
 #define BAREOS_STORED_STORED_JCR_IMPL_H_
 
+#include <mutex>
+#include <vector>
+
 #include "stored/read_ctx.h"
 #include "stored/stored_conf.h"
 #include "lib/thread_util.h"
@@ -58,6 +61,17 @@ struct DeviceWaitTimes {
   int32_t wait_sec{};
   int32_t rem_wait_sec{};
   int32_t num_wait{};
+};
+
+struct PendingJobMedia {
+  bool zero{false};
+  int64_t vol_media_id{0};
+  uint32_t first_index{0};
+  uint32_t last_index{0};
+  uint32_t start_file{0};
+  uint32_t end_file{0};
+  uint32_t start_block{0};
+  uint32_t end_block{0};
 };
 
 }  // namespace storagedaemon
@@ -100,6 +114,8 @@ struct StoredJcrImpl {
 
   storagedaemon::ReadSession read_session;
   storagedaemon::DeviceWaitTimes device_wait_times;
+  std::mutex jobmedia_mutex;
+  std::vector<storagedaemon::PendingJobMedia> pending_jobmedia;
 };
 /* clang-format on */
 
