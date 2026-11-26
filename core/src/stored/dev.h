@@ -277,6 +277,11 @@ class Device {
   uint64_t volume_capacity{}; /**< Advisory capacity */
   uint64_t max_spool_size{};  /**< Maximum spool file size */
   uint64_t spool_size{};      /**< Current spool size for this device */
+  uint64_t ring_buffer_size{}; /**< Tape ring buffer capacity (0=disabled) */
+  uint32_t ring_buffer_low_watermark{}; /**< Prefill watermark % (0..95) */
+  uint64_t ring_buffer_min_speed{};     /**< Low-speed hold bytes/sec */
+  utime_t ring_buffer_min_speed_threshold{}; /**< Low-speed threshold sec */
+  utime_t ring_buffer_min_speed_recovery{};  /**< Low-speed recovery sec */
   uint32_t max_rewind_wait{}; /**< Max secs to allow for rewind */
   uint32_t max_open_wait{};   /**< Max secs to allow for open */
   uint32_t max_open_vols{};   /**< Max simultaneous open volumes */
@@ -480,6 +485,34 @@ public:
   virtual bool DeviceStatus(DeviceStatusInformation*) { return false; }
   virtual SeekMode GetSeekMode() const = 0;
   virtual bool CanReadConcurrently() const { return false; }
+
+  // Lossless tape ring buffer & hardware crypto hooks (overridden by tape dev)
+  virtual bool HasRingBuffer() const { return false; }
+  virtual bool IsRingBufferActive() const { return false; }
+  virtual bool EnqueueRingBlock(DeviceControlRecord*, DeviceBlock*, uint32_t)
+  {
+    return false;
+  }
+  virtual bool EnqueueRingWeof(DeviceControlRecord*, int, bool)
+  {
+    return false;
+  }
+  virtual bool HarvestRingBuffer(DeviceControlRecord*) { return true; }
+  virtual bool DrainRingBuffer(DeviceControlRecord*) { return true; }
+  virtual bool PrepareRingErrorForReplay(DeviceControlRecord*) { return true; }
+  virtual bool ReplayRingBuffer(DeviceControlRecord*) { return true; }
+  virtual void DiscardRingBuffer() {}
+  virtual bool HasUnreplayedRingData() const { return false; }
+  virtual uint64_t RingBufferedPayloadBytes() const { return 0; }
+  virtual bool IsCryptoGuardTripped() const { return false; }
+  virtual void ClearCryptoGuardTripped() {}
+  virtual bool VerifyHwEncryptionForReuse(DeviceControlRecord*) { return true; }
+  virtual void FormatRingBufferStatus(PoolMem&) const {}
+  virtual bool raw_weof(int num) { return weof(num); }
+  virtual ssize_t raw_d_write(int t_fd, const void* buffer, size_t count)
+  {
+    return d_write(t_fd, buffer, count);
+  }
 
   // Low level operations
   virtual int d_ioctl(int fd, ioctl_req_t request, char* mt_com = NULL) = 0;

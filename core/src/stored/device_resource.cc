@@ -89,6 +89,11 @@ DeviceResource::DeviceResource(const DeviceResource& other)
   volume_capacity = other.volume_capacity;
   max_spool_size = other.max_spool_size;
   max_job_spool_size = other.max_job_spool_size;
+  ring_buffer_size = other.ring_buffer_size;
+  ring_buffer_low_watermark = other.ring_buffer_low_watermark;
+  ring_buffer_min_speed = other.ring_buffer_min_speed;
+  ring_buffer_min_speed_threshold = other.ring_buffer_min_speed_threshold;
+  ring_buffer_min_speed_recovery = other.ring_buffer_min_speed_recovery;
 
   if (other.mount_point) { mount_point = strdup(other.mount_point); }
   if (other.mount_command) { mount_command = strdup(other.mount_command); }
@@ -143,6 +148,11 @@ DeviceResource& DeviceResource::operator=(const DeviceResource& rhs)
   volume_capacity = rhs.volume_capacity;
   max_spool_size = rhs.max_spool_size;
   max_job_spool_size = rhs.max_job_spool_size;
+  ring_buffer_size = rhs.ring_buffer_size;
+  ring_buffer_low_watermark = rhs.ring_buffer_low_watermark;
+  ring_buffer_min_speed = rhs.ring_buffer_min_speed;
+  ring_buffer_min_speed_threshold = rhs.ring_buffer_min_speed_threshold;
+  ring_buffer_min_speed_recovery = rhs.ring_buffer_min_speed_recovery;
 
   mount_point = rhs.mount_point;
   mount_command = rhs.mount_command;

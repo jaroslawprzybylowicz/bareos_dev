@@ -543,6 +543,17 @@ bool DeviceControlRecord::DoUnload()
 {
   DeviceControlRecord* dcr = this;
 
+  // Flush buffered encrypted writes BEFORE bSdEventVolumeUnload clears the
+  // drive key (skip when !CanWrite(), e.g. EOT switch preserving replay slots).
+  if (dev && dev->HasRingBuffer() && dev->CanWrite()
+      && !dev->IsCryptoGuardTripped() && (!jcr || !jcr->IsJobCanceled())) {
+    dev->rLock();
+    const bool drained = dev->DrainRingBuffer(dcr);
+    if (!drained) { dev->DiscardRingBuffer(); }
+    dev->Unlock();
+    if (!drained) { return false; }
+  }
+
   if (GeneratePluginEvent(jcr, bSdEventVolumeUnload, dcr) != bRC_OK) {
     return false;
   }

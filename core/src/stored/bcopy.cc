@@ -30,6 +30,7 @@
 #include "include/exit_codes.h"
 #include "stored/stored.h"
 #include "stored/stored_globals.h"
+#include "stored/device.h"
 #include "stored/device_control_record.h"
 #include "lib/crypto_cache.h"
 #include "stored/acquire.h"
@@ -238,35 +239,50 @@ int main(int argc, char* argv[])
 
   Dmsg0(100, "About to acquire device for writing\n");
 
+  bool ok = false;
   // For we must now acquire the device for writing
   out_dev->rLock(false);
   if (!out_dev->open(out_jcr->sd_impl->dcr, DeviceMode::OPEN_READ_WRITE)) {
     Emsg1(M_FATAL, 0, T_("dev open failed: %s\n"), out_dev->errmsg);
     out_dev->Unlock();
-    exit(BEXIT_FAILURE);
+    goto cleanup;
   }
   out_dev->Unlock();
-  if (!AcquireDeviceForAppend(out_jcr->sd_impl->dcr)) {
-    FreeJcr(in_jcr);
-    exit(BEXIT_FAILURE);
-  }
+  if (!AcquireDeviceForAppend(out_jcr->sd_impl->dcr)) { goto cleanup; }
   out_block = out_jcr->sd_impl->dcr->block;
 
-  bool ok = ReadRecords(in_jcr->sd_impl->dcr, RecordCb, MountNextReadVolume);
+  ok = ReadRecords(in_jcr->sd_impl->dcr, RecordCb, MountNextReadVolume);
 
   if (ok || out_dev->CanWrite()) {
     if (!out_jcr->sd_impl->dcr->WriteBlockToDevice()) {
       Pmsg0(000, T_("Write of last block failed.\n"));
+      ok = false;
+    }
+    if (out_dev->HasRingBuffer()) {
+      if (!DrainRingBufferWithEotFixup(out_jcr->sd_impl->dcr)) {
+        Pmsg0(000, T_("Drain of output ring buffer failed.\n"));
+        ok = false;
+      }
+    }
+    if (out_dev->IsTape() && out_dev->CanWrite() && out_dev->block_num > 0) {
+      out_dev->rLock();
+      if (!out_dev->weof(1)) {
+        Pmsg0(000, T_("Write of final EOF failed.\n"));
+        ok = false;
+      }
+      out_dev->Unlock();
     }
   }
 
   Pmsg2(000, T_("%u Jobs copied. %u records copied.\n"), jobs, records);
 
-
+cleanup:
   CleanupCompression(in_jcr);
   CleanupCompression(out_jcr);
   FreePlugins(out_jcr);
   FreePlugins(in_jcr);
+  if (in_dev) { in_dev->DiscardRingBuffer(); }
+  if (out_dev) { out_dev->DiscardRingBuffer(); }
   UnloadSdPlugins();
   FreeJcr(in_jcr);
   FreeJcr(out_jcr);
@@ -274,8 +290,7 @@ int main(int argc, char* argv[])
   delete in_dev;
   delete out_dev;
 
-
-  return BEXIT_SUCCESS;
+  return ok ? BEXIT_SUCCESS : BEXIT_FAILURE;
 }
 
 

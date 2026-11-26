@@ -210,6 +210,14 @@ static void InitiateDevice(JobControlRecord* jcr, Device* dev)
   dev->max_open_vols = dev->device_resource->max_open_vols;
   dev->vol_poll_interval = dev->device_resource->vol_poll_interval;
   dev->max_spool_size = dev->device_resource->max_spool_size;
+  dev->ring_buffer_size = dev->device_resource->ring_buffer_size;
+  dev->ring_buffer_low_watermark
+      = dev->device_resource->ring_buffer_low_watermark;
+  dev->ring_buffer_min_speed = dev->device_resource->ring_buffer_min_speed;
+  dev->ring_buffer_min_speed_threshold
+      = dev->device_resource->ring_buffer_min_speed_threshold;
+  dev->ring_buffer_min_speed_recovery
+      = dev->device_resource->ring_buffer_min_speed_recovery;
   dev->drive = dev->device_resource->drive;
   dev->drive_index = dev->device_resource->drive_index;
   dev->access_mode = dev->device_resource->access_mode;
@@ -924,6 +932,17 @@ bool Device::close(DeviceControlRecord* dcr)
     Dmsg2(100, "device %s already closed vol=%s\n", print_name(),
           VolHdr.VolumeName);
     goto bail_out; /* already closed */
+  }
+
+  if (HasRingBuffer()) {
+    if (dcr && CanWrite() && !IsCryptoGuardTripped()) {
+      if (!DrainRingBuffer(dcr)) {
+        DiscardRingBuffer();
+        retval = false;
+      }
+    } else if (!dcr || IsCryptoGuardTripped() || !HasUnreplayedRingData()) {
+      DiscardRingBuffer();
+    }
   }
 
   if (!norewindonclose) { OfflineOrRewind(); }

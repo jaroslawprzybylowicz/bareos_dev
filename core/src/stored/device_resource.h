@@ -84,6 +84,11 @@ class DeviceResource : public BareosResource {
   int64_t volume_capacity{0};        /**< Advisory capacity */
   int64_t max_spool_size{0};         /**< Max spool size for all jobs */
   int64_t max_job_spool_size{0};     /**< Max spool size for any single job */
+  uint64_t ring_buffer_size{0};      /**< Tape ring buffer capacity (0=off) */
+  uint32_t ring_buffer_low_watermark{0}; /**< Prefill watermark % (0..95) */
+  uint64_t ring_buffer_min_speed{0};     /**< Low-speed hold bytes/sec */
+  utime_t ring_buffer_min_speed_threshold{0}; /**< Low-speed hold trigger sec */
+  utime_t ring_buffer_min_speed_recovery{0};  /**< Low-speed recovery sec */
 
   char* mount_point;     /**< Mount point for require mount devices */
   char* mount_command;   /**< Mount command */

@@ -344,6 +344,12 @@ static bool DespoolData(DeviceControlRecord* dcr, bool commit)
     Dmsg1(100, "======= Set FI=%" PRId32 "\n", dir->get_FileIndex());
   }
 
+  if (ok && dcr->dev->HasRingBuffer() && !jcr->IsJobCanceled()) {
+    EmptyBlock(dcr->block);
+    ok = DrainRingBufferWithEotFixup(dcr);
+    if (!ok) { jcr->setJobStatus(JS_FatalError); }
+  }
+
   if (!dcr->DirCreateJobmediaRecord(false)) {
     Jmsg2(jcr, M_FATAL, 0,
           T_("Could not create JobMedia record for Volume=\"%s\" Job=%s\n"),

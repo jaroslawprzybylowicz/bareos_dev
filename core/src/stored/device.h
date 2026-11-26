@@ -24,11 +24,18 @@
 
 namespace storagedaemon {
 
+class DeviceControlRecord;
+struct BootStrapRecord;
+struct DeviceRecord;
+
 bool FirstOpenDevice(DeviceControlRecord* dcr);
 bool FixupDeviceBlockWriteError(DeviceControlRecord* dcr, int retries = 4);
+bool DrainRingBufferWithEotFixup(DeviceControlRecord* dcr);
 void SetStartVolPosition(DeviceControlRecord* dcr);
 void SetNewVolumeParameters(DeviceControlRecord* dcr);
 void SetNewFileParameters(DeviceControlRecord* dcr);
+bool FlushPendingJobMedia(DeviceControlRecord* dcr);
+bool TerminateWritingVolume(DeviceControlRecord* dcr);
 BootStrapRecord* PositionDeviceToFirstFile(JobControlRecord* jcr,
                                            DeviceControlRecord* dcr);
 bool TryDeviceRepositioning(JobControlRecord* jcr,

@@ -43,6 +43,7 @@
 #include "lib/berrno.h"
 #include "include/jcr.h"
 #include "stored/block.h"
+#include "stored/device.h"
 #include "stored/stored_jcr_impl.h"
 #include "lib/bpipe.h"
 
@@ -410,6 +411,7 @@ DeviceControlRecord* AcquireDeviceForAppend(DeviceControlRecord* dcr)
   Device* dev = dcr->dev;
   JobControlRecord* jcr = dcr->jcr;
   bool retval = false;
+  bool reused_volume = false;
 
   Enter(200);
   InitDeviceWaitTimers(dcr);
@@ -428,10 +430,67 @@ DeviceControlRecord* AcquireDeviceForAppend(DeviceControlRecord* dcr)
     goto get_out;
   }
 
-  dev->ClearUnload();
+  // Fast-path reuse when the device is already mounted and appendable
+  // (concurrent writers or AlwaysOpen = yes sequential jobs). Avoids rewinding
+  // under an active writer/ring buffer and eliminates full-tape rewind+MTEOM
+  // between sequential jobs while enforcing KIC & guard-tripped invariants.
+  if (dev->CanAppend() && dev->IsOpen() && dev->IsLabeled() && !dev->AtWeot()
+      && !dev->MustUnload() && !dev->IsCryptoGuardTripped()
+      && bstrcmp(dcr->pool_name, dev->pool_name)
+      && bstrcmp(dcr->pool_type, dev->pool_type)) {
+    if (dev->num_writers > 0) {
+      const bool vol_appendable
+          = bstrcmp(dev->VolCatInfo.VolCatStatus, "Append");
+      const bool within_vol_jobs
+          = (dev->VolCatInfo.VolCatMaxJobs == 0)
+            || (dev->VolCatInfo.VolCatJobs < dev->VolCatInfo.VolCatMaxJobs);
+      if (vol_appendable && within_vol_jobs
+          && dev->VerifyHwEncryptionForReuse(dcr)) {
+        bstrncpy(dcr->VolumeName, dev->VolHdr.VolumeName,
+                 sizeof(dcr->VolumeName));
+        dcr->VolCatInfo = dev->VolCatInfo;
+        dcr->setVolCatInfo(true);
+        SetNewFileParameters(dcr);
+        reused_volume = true;
+      }
+    } else {
+      dev->rLock(true);
+      BlockDevice(dev, BST_DOING_ACQUIRE);
+      dev->Unlock();
 
+      bstrncpy(dcr->VolumeName, dev->VolHdr.VolumeName,
+               sizeof(dcr->VolumeName));
+      if (dcr->DirGetVolumeInfo(GET_VOL_INFO_FOR_WRITE)
+          && bstrcmp(dcr->VolumeName, dev->VolHdr.VolumeName)
+          && dcr->IsTapePositionOk() && dev->VerifyHwEncryptionForReuse(dcr)) {
+        dev->Lock();
+        dev->VolCatInfo = dcr->VolCatInfo;
+        SetNewFileParameters(dcr);
+        UnblockDevice(dev);
+        reused_volume = true;
+      } else {
+        dev->Lock();
+        UnblockDevice(dev);
+      }
+    }
+  }
 
-  {
+  // Never fall through to MountNextWriteVolume() while other writers are
+  // actively streaming to this device (rewinding/unloading would corrupt them).
+  if (!reused_volume && dev->num_writers > 0) {
+    Jmsg1(jcr, M_FATAL, 0,
+          T_("Cannot reuse active volume on device %s while other writers "
+             "are active.\n"),
+          dev->print_name());
+    goto get_out;
+  }
+
+  if (!reused_volume) {
+    dev->ClearUnload();
+    if (dev->num_writers == 0 && dev->IsCryptoGuardTripped()) {
+      dev->ClearAppend();
+      dev->ClearCryptoGuardTripped();
+    }
     dev->rLock(true);
     BlockDevice(dev, BST_DOING_ACQUIRE);
     dev->Unlock();
@@ -505,6 +564,18 @@ bool ReleaseDevice(DeviceControlRecord* dcr)
   if (!jcr->IsJobCanceled()) {
     if (!dev->d_flush(dcr)) {
       Jmsg(jcr, M_FATAL, 0, "Failed to flush device %s.\n", dev->print_name());
+      jcr->setJobStatusWithPriorityCheck(JS_ErrorTerminated);
+      retval = false;
+    }
+  }
+
+  // Drain any buffered ring blocks (with EOT fixup if needed) outside
+  // with_volume_lock so FixupDeviceBlockWriteError never unlocks/relocks
+  // dev->mutex_ while holding the global vol_list_lock.
+  if (dev->HasRingBuffer() && dev->num_writers > 0 && !jcr->IsJobCanceled()) {
+    if (!DrainRingBufferWithEotFixup(dcr) || dev->IsCryptoGuardTripped()) {
+      jcr->setJobStatusWithPriorityCheck(JS_ErrorTerminated);
+      retval = false;
     }
   }
 
@@ -535,16 +606,37 @@ bool ReleaseDevice(DeviceControlRecord* dcr)
         VolumeUnused(dcr);
       }
     } else if (dev->num_writers > 0) {
+      if (dev->HasRingBuffer()) {
+        if (!FlushPendingJobMedia(dcr)) {
+          jcr->setJobStatusWithPriorityCheck(JS_ErrorTerminated);
+          retval = false;
+        }
+      }
+
       /* Note if WEOT is set, we are at the end of the tape and may not be
        * positioned correctly, so the job_media_record and update_vol_info have
        * already been done, which means we skip them here. */
       dev->num_writers--;
       Dmsg1(100, "There are %d writers in ReleaseDevice\n", dev->num_writers);
+
+      // When the last writer leaves, ensure no unwritten/prefilling/canceled
+      // ring data can survive to contaminate a subsequent job.
+      if (dev->num_writers == 0 && dev->HasRingBuffer()) {
+        if (jcr->IsJobCanceled() || !retval || dev->IsCryptoGuardTripped()
+            || dev->HasUnreplayedRingData()
+            || dev->RingBufferedPayloadBytes() > 0) {
+          dev->DiscardRingBuffer();
+        }
+      }
+
       if (dcr->VolFirstIndex) {
         // Send a new jobmedia record if we have written to a volume
         // take note that the volume we wrote to is not necessarily the volume
         // that is currently inside the device.
-        dcr->DirCreateJobmediaRecord(false);
+        if (!dcr->DirCreateJobmediaRecord(false)) {
+          jcr->setJobStatusWithPriorityCheck(JS_ErrorTerminated);
+          retval = false;
+        }
       }
       if (dev->IsLabeled()) {
         Dmsg2(200, "dir_create_jobmedia. Release vol=%s dev=%s\n",
@@ -554,12 +646,20 @@ bool ReleaseDevice(DeviceControlRecord* dcr)
               jcr, M_FATAL, 0,
               T_("Could not create JobMedia record for Volume=\"%s\" Job=%s\n"),
               dcr->getVolCatName(), jcr->Job);
+          jcr->setJobStatusWithPriorityCheck(JS_ErrorTerminated);
+          retval = false;
         }
 
         // If no more writers, and no errors, and wrote something, write an EOF
         if (!dev->num_writers && dev->CanWrite() && dev->block_num > 0) {
-          dev->weof(1);
-          WriteAnsiIbmLabels(dcr, ANSI_EOF_LABEL, dev->VolHdr.VolumeName);
+          if (!dev->weof(1)) {
+            Jmsg(jcr, M_FATAL, 0, T_("Unable to write EOF on %s. ERR=%s\n"),
+                 dev->print_name(), dev->bstrerror());
+            jcr->setJobStatusWithPriorityCheck(JS_ErrorTerminated);
+            retval = false;
+          } else {
+            WriteAnsiIbmLabels(dcr, ANSI_EOF_LABEL, dev->VolHdr.VolumeName);
+          }
         }
         if (!dev->AtWeot()) {
           dev->VolCatInfo.VolCatFiles = dev->file; /* set number of files */
@@ -571,6 +671,12 @@ bool ReleaseDevice(DeviceControlRecord* dcr)
                 dev->getVolCatName(), dev->print_name());
         }
         if (dev->num_writers == 0) { /* if not being used */
+          if (dev->IsCryptoGuardTripped()) {
+            jcr->setJobStatusWithPriorityCheck(JS_ErrorTerminated);
+            retval = false;
+            dev->ClearAppend();
+            dev->ClearCryptoGuardTripped();
+          }
           VolumeUnused(dcr); /*  we obviously are not using the volume */
         }
       }
