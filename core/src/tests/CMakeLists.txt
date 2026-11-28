@@ -533,6 +533,11 @@ bareos_add_test(
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   target_link_options(scsi_lli_test PRIVATE -Wl,--wrap=ioctl)
 endif()
+bareos_add_test(
+  scsi_crypto_page_test
+  ADDITIONAL_SOURCES ../lib/scsi_crypto.cc
+  LINK_LIBRARIES GTest::gtest_main Bareos::Lib OpenSSL::Crypto
+)
 
 if(ENABLE_BARRI)
   if(HAVE_WIN32)
