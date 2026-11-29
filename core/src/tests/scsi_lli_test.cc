@@ -33,6 +33,7 @@
 
 #if defined(HAVE_LINUX_OS) && defined(HAVE_LOWLEVEL_SCSI_INTERFACE)
 #  include <fcntl.h>
+#  include <scsi/scsi.h>
 #  include <scsi/sg.h>
 #  include <unistd.h>
 
@@ -201,6 +202,153 @@ TEST_F(ScsiLliLinuxSgIoTest, FdMinusOneWithMissingDeviceFailsWithoutIoctl)
                                cdb.data(), cdb.size(), page.data(),
                                page.size()));
   EXPECT_EQ(calls, 0u);
+}
+
+TEST_F(ScsiLliLinuxSgIoTest, RetriesTransientUnitAttentionUpToMaxAndSucceeds)
+{
+  char tmpl[] = "/tmp/bareos_scsi_lli_uaok_XXXXXX";
+  const int tmp_fd = mkstemp(tmpl);
+  ASSERT_GE(tmp_fd, 0);
+  close(tmp_fd);
+
+  std::array<uint8_t, 6> cdb{};
+  std::array<uint8_t, 16> page{};
+  int first_fd = -1;
+  std::size_t calls = 0;
+
+  g_sg_io_handler = [&](int fd, sg_io_hdr_t* hdr) -> int {
+    ++calls;
+    if (first_fd == -1) {
+      first_fd = fd;
+    } else {
+      EXPECT_EQ(fd, first_fd);
+    }
+    if (calls <= 3) {
+      constexpr std::array<uint8_t, 18> kUa
+          = {0x70, 0x00, 0x06, 0x00, 0x00, 0x00, 0x00, 0x0a, 0x00,
+             0x00, 0x00, 0x00, 0x28, 0x00, 0x00, 0x00, 0x00, 0x00};
+      std::memcpy(hdr->sbp, kUa.data(), kUa.size());
+      hdr->sb_len_wr = kUa.size();
+      hdr->masked_status = CHECK_CONDITION;
+      hdr->host_status = 0;
+      hdr->info = SG_INFO_CHECK;
+      return 0;
+    }
+    hdr->info = SG_INFO_OK;
+    return 0;
+  };
+
+  EXPECT_TRUE(RecvScsiCmdPage(-1, tmpl, cdb.data(), cdb.size(), page.data(),
+                              page.size()));
+  EXPECT_EQ(calls, 4u);
+  ASSERT_GE(first_fd, 0);
+  errno = 0;
+  EXPECT_EQ(fcntl(first_fd, F_GETFD), -1);
+  EXPECT_EQ(errno, EBADF);
+  unlink(tmpl);
+}
+
+TEST_F(ScsiLliLinuxSgIoTest, FailsAfterMaxUnitAttentionRetriesAndClosesFd)
+{
+  char tmpl[] = "/tmp/bareos_scsi_lli_uafail_XXXXXX";
+  const int tmp_fd = mkstemp(tmpl);
+  ASSERT_GE(tmp_fd, 0);
+  close(tmp_fd);
+
+  std::array<uint8_t, 6> cdb{};
+  std::array<uint8_t, 16> page{};
+  int captured_fd = -1;
+  std::size_t calls = 0;
+
+  g_sg_io_handler = [&](int fd, sg_io_hdr_t* hdr) -> int {
+    ++calls;
+    captured_fd = fd;
+    constexpr std::array<uint8_t, 18> kUa
+        = {0x70, 0x00, 0x06, 0x00, 0x00, 0x00, 0x00, 0x0a, 0x00,
+           0x00, 0x00, 0x00, 0x29, 0x00, 0x00, 0x00, 0x00, 0x00};
+    std::memcpy(hdr->sbp, kUa.data(), kUa.size());
+    hdr->sb_len_wr = kUa.size();
+    hdr->masked_status = CHECK_CONDITION;
+    hdr->host_status = 0;
+    hdr->info = SG_INFO_CHECK;
+    return 0;
+  };
+
+  EXPECT_FALSE(send_scsi_cmd_page(-1, tmpl, cdb.data(), cdb.size(), page.data(),
+                                  page.size()));
+  EXPECT_EQ(calls, 4u);
+  ASSERT_GE(captured_fd, 0);
+  errno = 0;
+  EXPECT_EQ(fcntl(captured_fd, F_GETFD), -1);
+  EXPECT_EQ(errno, EBADF);
+  unlink(tmpl);
+}
+
+TEST_F(ScsiLliLinuxSgIoTest,
+       DoesNotRetryDeferredHostErrorOrNonUnitAttentionSense)
+{
+  int pipe_fds[2]{-1, -1};
+  ASSERT_EQ(pipe(pipe_fds), 0);
+
+  std::array<uint8_t, 6> cdb{};
+  std::array<uint8_t, 16> page{};
+
+  // Deferred UNIT ATTENTION (0x71) must not be retried.
+  std::size_t calls = 0;
+  g_sg_io_handler = [&](int, sg_io_hdr_t* hdr) -> int {
+    ++calls;
+    constexpr std::array<uint8_t, 18> kDeferredUa
+        = {0x71, 0x00, 0x06, 0x00, 0x00, 0x00, 0x00, 0x0a, 0x00,
+           0x00, 0x00, 0x00, 0x28, 0x00, 0x00, 0x00, 0x00, 0x00};
+    std::memcpy(hdr->sbp, kDeferredUa.data(), kDeferredUa.size());
+    hdr->sb_len_wr = kDeferredUa.size();
+    hdr->masked_status = CHECK_CONDITION;
+    hdr->host_status = 0;
+    hdr->info = SG_INFO_CHECK;
+    return 0;
+  };
+  EXPECT_FALSE(send_scsi_cmd_page(pipe_fds[0], "/unused", cdb.data(),
+                                  cdb.size(), page.data(), page.size()));
+  EXPECT_EQ(calls, 1u);
+
+  // Non-zero host_status with UNIT ATTENTION sense must not be retried.
+  calls = 0;
+  g_sg_io_handler = [&](int, sg_io_hdr_t* hdr) -> int {
+    ++calls;
+    constexpr std::array<uint8_t, 18> kUa
+        = {0x70, 0x00, 0x06, 0x00, 0x00, 0x00, 0x00, 0x0a, 0x00,
+           0x00, 0x00, 0x00, 0x28, 0x00, 0x00, 0x00, 0x00, 0x00};
+    std::memcpy(hdr->sbp, kUa.data(), kUa.size());
+    hdr->sb_len_wr = kUa.size();
+    hdr->masked_status = CHECK_CONDITION;
+    hdr->host_status = 0x07;
+    hdr->info = SG_INFO_CHECK;
+    return 0;
+  };
+  EXPECT_FALSE(send_scsi_cmd_page(pipe_fds[0], "/unused", cdb.data(),
+                                  cdb.size(), page.data(), page.size()));
+  EXPECT_EQ(calls, 1u);
+
+  // Non-UNIT ATTENTION sense (ILLEGAL REQUEST) must not be retried.
+  calls = 0;
+  g_sg_io_handler = [&](int, sg_io_hdr_t* hdr) -> int {
+    ++calls;
+    constexpr std::array<uint8_t, 8> kIllegalReq
+        = {0x72, 0x05, 0x26, 0x00, 0x00, 0x00, 0x00, 0x00};
+    std::memcpy(hdr->sbp, kIllegalReq.data(), kIllegalReq.size());
+    hdr->sb_len_wr = kIllegalReq.size();
+    hdr->masked_status = CHECK_CONDITION;
+    hdr->host_status = 0;
+    hdr->info = SG_INFO_CHECK;
+    return 0;
+  };
+  EXPECT_FALSE(send_scsi_cmd_page(pipe_fds[0], "/unused", cdb.data(),
+                                  cdb.size(), page.data(), page.size()));
+  EXPECT_EQ(calls, 1u);
+
+  EXPECT_NE(fcntl(pipe_fds[0], F_GETFD), -1);
+  close(pipe_fds[0]);
+  close(pipe_fds[1]);
 }
 
 }  // namespace

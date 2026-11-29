@@ -211,6 +211,16 @@ constexpr ScsiSenseInfo DecodeScsiSense(std::span<const uint8_t> sense) noexcept
   return {};
 }
 
+inline constexpr int kMaxScsiUnitAttentionRetries = 3;
+
+constexpr bool ShouldRetryScsiUnitAttention(
+    const ScsiSenseInfo& sense,
+    int attempt,
+    int max_retries = kMaxScsiUnitAttentionRetries) noexcept
+{
+  return sense.IsUnitAttention() && attempt < max_retries;
+}
+
 bool RecvScsiCmdPage(int fd,
                      const char* device_name,
                      void* cdb,

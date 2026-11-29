@@ -138,6 +138,16 @@ static_assert(!DecodeScsiSense(kDescBit7Deferred).valid);
 static_assert(!DecodeScsiSense(kDescTooShort).valid);
 static_assert(!DecodeScsiSense(kFixedTooShort).valid);
 static_assert(!DecodeScsiSense(kUnknownSense).valid);
+
+// UNIT ATTENTION retry predicate checks.
+static_assert(ShouldRetryScsiUnitAttention(kDecodedFixedCurrentUa, 0));
+static_assert(ShouldRetryScsiUnitAttention(kDecodedFixedCurrentUa, 2));
+static_assert(!ShouldRetryScsiUnitAttention(kDecodedFixedCurrentUa,
+                                            kMaxScsiUnitAttentionRetries));
+static_assert(!ShouldRetryScsiUnitAttention(kDecodedFixedDeferredUa, 0));
+static_assert(!ShouldRetryScsiUnitAttention(kDecodedDescDeferredUa, 0));
+static_assert(!ShouldRetryScsiUnitAttention(kDecodedDescCurrent, 0));
+static_assert(!ShouldRetryScsiUnitAttention(ScsiSenseInfo{}, 0));
 }  // namespace
 
 TEST(BStringList, ConstructorsTest)

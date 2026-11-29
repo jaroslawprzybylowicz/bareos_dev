@@ -73,46 +73,52 @@ static void LogLinuxSgIoFailure(int fd,
   }
 }
 
-static bool ExecuteLinuxSgIo(int fd,
-                             const char* device_name,
-                             void* cdb,
-                             unsigned int cdb_len,
-                             void* cmd_page,
-                             unsigned int cmd_page_len,
-                             int direction)
+struct LinuxSgIoResult {
+  bool ok{false};
+  bool ioctl_failed{false};
+  sg_io_hdr_t io_hdr{};
+  ScsiSenseInfo sense{};
+};
+
+static LinuxSgIoResult ExecuteLinuxSgIo(int fd,
+                                        void* cdb,
+                                        unsigned int cdb_len,
+                                        void* cmd_page,
+                                        unsigned int cmd_page_len,
+                                        int direction)
 {
-  sg_io_hdr_t io_hdr;
+  LinuxSgIoResult result;
   SCSI_PAGE_SENSE sense;
 
   memset(&sense, 0, sizeof(sense));
-  memset(&io_hdr, 0, sizeof(io_hdr));
-  io_hdr.interface_id = 'S';
-  io_hdr.cmd_len = cdb_len;
-  io_hdr.mx_sb_len = sizeof(sense);
-  io_hdr.dxfer_direction = direction;
-  io_hdr.dxfer_len = cmd_page_len;
-  io_hdr.dxferp = (char*)cmd_page;
-  io_hdr.cmdp = (unsigned char*)cdb;
-  io_hdr.sbp = (unsigned char*)&sense;
+  result.io_hdr.interface_id = 'S';
+  result.io_hdr.cmd_len = cdb_len;
+  result.io_hdr.mx_sb_len = sizeof(sense);
+  result.io_hdr.dxfer_direction = direction;
+  result.io_hdr.dxfer_len = cmd_page_len;
+  result.io_hdr.dxferp = (char*)cmd_page;
+  result.io_hdr.cmdp = (unsigned char*)cdb;
+  result.io_hdr.sbp = (unsigned char*)&sense;
 
-  if (ioctl(fd, SG_IO, &io_hdr) < 0) {
+  if (ioctl(fd, SG_IO, &result.io_hdr) < 0) {
     BErrNo be;
 
     Emsg2(M_ERROR, 0, T_("Unable to perform SG_IO ioctl on fd %d: ERR=%s\n"),
           fd, be.bstrerror());
-    return false;
+    result.ioctl_failed = true;
+    return result;
   }
 
-  if ((io_hdr.info & SG_INFO_OK_MASK) != SG_INFO_OK) {
+  if ((result.io_hdr.info & SG_INFO_OK_MASK) != SG_INFO_OK) {
     const std::size_t sense_len
-        = std::min<std::size_t>(io_hdr.sb_len_wr, sizeof(sense));
-    const ScsiSenseInfo decoded = DecodeScsiSense(
+        = std::min<std::size_t>(result.io_hdr.sb_len_wr, sizeof(sense));
+    result.sense = DecodeScsiSense(
         {reinterpret_cast<const uint8_t*>(&sense), sense_len});
-    LogLinuxSgIoFailure(fd, device_name, io_hdr, decoded);
-    return false;
+    return result;
   }
 
-  return true;
+  result.ok = true;
+  return result;
 }
 
 // Core interface function to lowlevel SCSI interface.
@@ -139,8 +145,27 @@ static inline bool do_scsi_cmd_page([[maybe_unused]] int fd,
     opened_device = true;
   }
 
-  const bool retval = ExecuteLinuxSgIo(fd, device_name, cdb, cdb_len, cmd_page,
-                                       cmd_page_len, direction);
+  bool retval = false;
+  for (int attempt = 0; attempt <= kMaxScsiUnitAttentionRetries; ++attempt) {
+    const LinuxSgIoResult res
+        = ExecuteLinuxSgIo(fd, cdb, cdb_len, cmd_page, cmd_page_len, direction);
+    if (res.ok) {
+      retval = true;
+      break;
+    }
+    if (res.ioctl_failed) { break; }
+    if (res.io_hdr.host_status == 0
+        && res.io_hdr.masked_status == CHECK_CONDITION
+        && ShouldRetryScsiUnitAttention(res.sense, attempt)) {
+      Dmsg3(100,
+            "SCSI UNIT ATTENTION (SK=0x%02x ASC=0x%02x ASCQ=0x%02x), "
+            "retrying\n",
+            res.sense.sense_key, res.sense.asc, res.sense.ascq);
+      continue;
+    }
+    LogLinuxSgIoFailure(fd, device_name, res.io_hdr, res.sense);
+    break;
+  }
 
   // See if we opened the device in this function, if so close it.
   if (opened_device) { close(fd); }
