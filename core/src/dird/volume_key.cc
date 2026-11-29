@@ -47,10 +47,7 @@ namespace directordaemon {
 
 bool GenerateNewEncryptionKey(UaContext* ua, MediaDbRecord* mr)
 {
-  int length;
-  char* passphrase;
-
-  passphrase = generate_crypto_passphrase(DEFAULT_PASSPHRASE_LENGTH);
+  char* passphrase = generate_crypto_passphrase(DEFAULT_PASSPHRASE_LENGTH);
   if (!passphrase) {
     ua->ErrorMsg(
         T_("Failed to generate new encryption passphrase for Volume %s.\n"),
@@ -60,28 +57,23 @@ bool GenerateNewEncryptionKey(UaContext* ua, MediaDbRecord* mr)
 
   // See if we need to wrap the passphrase.
   if (me->keyencrkey.value) {
-    char* wrapped_passphrase;
-
-    length = DEFAULT_PASSPHRASE_LENGTH + 8;
-    wrapped_passphrase = (char*)malloc(length);
-    memset(wrapped_passphrase, 0, length);
-    if (auto error = AesWrap(
-            (unsigned char*)me->keyencrkey.value, DEFAULT_PASSPHRASE_LENGTH / 8,
-            (unsigned char*)passphrase, (unsigned char*)wrapped_passphrase)) {
+    uint8_t wrapped_passphrase[DEFAULT_PASSPHRASE_LENGTH + 8]{};
+    if (auto error = AesWrap((unsigned char*)me->keyencrkey.value,
+                             DEFAULT_PASSPHRASE_LENGTH / 8,
+                             (unsigned char*)passphrase, wrapped_passphrase)) {
       ua->ErrorMsg(T_("Failed to wrap passphrase ERR=%s.\n"), error->c_str());
       free(passphrase);
-      free(wrapped_passphrase);
       return false;
     }
 
-    free(passphrase);
-    passphrase = wrapped_passphrase;
+    BinToBase64(mr->EncrKey, sizeof(mr->EncrKey),
+                reinterpret_cast<const char*>(wrapped_passphrase),
+                sizeof(wrapped_passphrase), true);
   } else {
-    length = DEFAULT_PASSPHRASE_LENGTH;
+    // The passphrase is always base64 encoded.
+    BinToBase64(mr->EncrKey, sizeof(mr->EncrKey), passphrase,
+                DEFAULT_PASSPHRASE_LENGTH, true);
   }
-
-  // The passphrase is always base64 encoded.
-  BinToBase64(mr->EncrKey, sizeof(mr->EncrKey), passphrase, length, true);
 
   free(passphrase);
   return true;

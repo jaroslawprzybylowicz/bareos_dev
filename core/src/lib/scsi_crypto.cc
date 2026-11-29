@@ -115,7 +115,9 @@ bool ClearScsiEncryptionKey(int fd, const char* device_name)
  * The Send Encryption Key page has the encryption
  * and decryption set to not disabled and the key is filled.
  */
-bool SetScsiEncryptionKey(int fd, const char* device_name, char* encryption_key)
+bool SetScsiEncryptionKey(int fd,
+                          const char* device_name,
+                          const char* encryption_key)
 {
   /* Create a SPOUT Set Encryption Key CDB and
    *        a SPOUT Send Encryption Key Page */
@@ -624,7 +626,7 @@ bool IsScsiEncryptionEnabled(int fd, const char* device_name)
 
 bool ClearScsiEncryptionKey(int, const char*) { return false; }
 
-bool SetScsiEncryptionKey(int, const char*, char*) { return false; }
+bool SetScsiEncryptionKey(int, const char*, const char*) { return false; }
 
 int GetScsiDriveEncryptionStatus(int, const char*, POOLMEM*& status, int indent)
 {

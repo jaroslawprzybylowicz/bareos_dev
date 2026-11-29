@@ -22,6 +22,14 @@
 #define BAREOS_LIB_PASSPHRASE_H_
 
 #include <cstdint>
+#include <string_view>
+
+inline constexpr std::string_view kLegacyPassphraseChars
+    = "abcdefghijklmnopqrstuvwxyz"
+      "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+      "0123456789"
+      "!@#$%^&*()-_=+|[]{};:,.<>?/~";
+
 char* generate_crypto_passphrase(uint16_t length);
 
 #endif  // BAREOS_LIB_PASSPHRASE_H_

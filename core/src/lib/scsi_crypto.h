@@ -347,7 +347,9 @@ typedef struct {
 /* clang-format on */
 
 bool ClearScsiEncryptionKey(int fd, const char* device);
-bool SetScsiEncryptionKey(int fd, const char* device, char* encryption_key);
+bool SetScsiEncryptionKey(int fd,
+                          const char* device,
+                          const char* encryption_key);
 int GetScsiDriveEncryptionStatus(int fd,
                                  const char* device_name,
                                  POOLMEM*& status,

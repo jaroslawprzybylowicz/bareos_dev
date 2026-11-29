@@ -2,7 +2,7 @@
    BAREOS® - Backup Archiving REcovery Open Sourced
 
    Copyright (C) 2011-2012 Planets Communications B.V.
-   Copyright (C) 2013-2025 Bareos GmbH & Co. KG
+   Copyright (C) 2013-2026 Bareos GmbH & Co. KG
 
    This program is Free Software; you can redistribute it and/or
    modify it under the terms of version three of the GNU Affero General Public
@@ -42,11 +42,6 @@ char* generate_crypto_passphrase(uint16_t length)
   uint16_t vc_len, cnt, c;
   char* passphrase;
   unsigned char* rand_bytes;
-  char valid_chars[]
-      = "abcdefghijklmnopqrstuvwxyz"
-        "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
-        "0123456789"
-        "!@#$%^&*()-_=+|[]{};:,.<>?/~";
 
   rand_bytes = (unsigned char*)malloc(length);
   passphrase = (char*)malloc(length);
@@ -70,10 +65,10 @@ char* generate_crypto_passphrase(uint16_t length)
    *
    * This conversion gives reasonable good passphrases with 32 bytes.
    * Tested was around 300k passphrases without one duplicate. */
-  vc_len = strlen(valid_chars);
+  vc_len = static_cast<uint16_t>(kLegacyPassphraseChars.size());
   for (cnt = 0; cnt < length; cnt++) {
     c = rand_bytes[cnt] % vc_len;
-    passphrase[cnt] = valid_chars[c];
+    passphrase[cnt] = kLegacyPassphraseChars[c];
   }
 
   free(rand_bytes);
