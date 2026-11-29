@@ -32,9 +32,12 @@
 
 static void IndentStatusMsg(POOLMEM*& status, const char* msg, int indent);
 
+#include "lib/passphrase.h"
 #include "lib/scsi_crypto.h"
 
 #ifdef HAVE_LOWLEVEL_SCSI_INTERFACE
+
+#  include <openssl/crypto.h>
 
 // Store a value as 2 bytes MSB/LSB
 static inline void set_2_byte_value(unsigned char* field, int value)
@@ -119,6 +122,13 @@ bool SetScsiEncryptionKey(int fd,
                           const char* device_name,
                           const char* encryption_key)
 {
+  auto decoded_key
+      = encryption_key ? DecodeScsiEncryptionKey(encryption_key) : std::nullopt;
+  if (!decoded_key) {
+    Emsg0(M_ERROR, 0, T_("Invalid SCSI encryption key format or length\n"));
+    return false;
+  }
+
   /* Create a SPOUT Set Encryption Key CDB and
    *        a SPOUT Send Encryption Key Page */
   SPP_SCSI_CDB cdb;
@@ -137,7 +147,9 @@ bool SetScsiEncryptionKey(int fd,
   sps->algorithmIndex = 0x01;
   sps->kadFormat = SPP_KAD_KEY_FORMAT_NORMAL;
   set_2_byte_value(sps->keyLength, SPP_KEY_LENGTH);
-  bstrncpy((char*)sps->keyData, encryption_key, SPP_KEY_LENGTH);
+  static_assert(SPP_KEY_LENGTH == kScsiKeyByteLength);
+  memcpy(sps->keyData, decoded_key->data(), SPP_KEY_LENGTH);
+  OPENSSL_cleanse(decoded_key->data(), decoded_key->size());
 
   // Set the length to the size of the SPP_PAGE_SDE we just filled.
   cmd_page_len = sizeof(SPP_PAGE_SDE);
@@ -155,8 +167,10 @@ bool SetScsiEncryptionKey(int fd,
   set_4_byte_value(cdb.allocation_length, cmd_page_len);
 
   // Set the new encryption key.
-  return send_scsi_cmd_page(fd, device_name, (void*)&cdb, cdb_len,
-                            (void*)&cmd_page, cmd_page_len);
+  const bool retval = send_scsi_cmd_page(fd, device_name, (void*)&cdb, cdb_len,
+                                         (void*)&cmd_page, cmd_page_len);
+  OPENSSL_cleanse(&cmd_page, sizeof(SPP_PAGE_SDE));
+  return retval;
 }
 
 /*
