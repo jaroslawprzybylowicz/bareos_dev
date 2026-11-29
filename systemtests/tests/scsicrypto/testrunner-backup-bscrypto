@@ -78,6 +78,20 @@ if [ "${gen_kek}" != "$read_kek" ]; then
   export estat=1
   exit 1
 fi
+if [[ ! "${gen_kek}" =~ ^hexkey:[0-9a-f]{64}$ ]]; then
+  printf "Generated KEK [%s] does not match expected hexkey:<64-char hex> format.\n" "${gen_kek}"
+  export estat=1
+  exit 1
+fi
+
+wrapped_test_keyfile="${tmp}/wrapped-hex.key"
+"${mybsc}" -g "${wrapped_test_keyfile}" -w "${keyfile}"
+unwrapped_test_key="$("${mybsc}" -k "${wrapped_test_keyfile}" -w "${keyfile}")"
+if [[ ! "${unwrapped_test_key}" =~ ^hexkey:[0-9a-f]{64}$ ]]; then
+  printf "Unwrapped key [%s] does not match expected hexkey:<64-char hex> format.\n" "${unwrapped_test_key}"
+  export estat=1
+  exit 1
+fi
 
 # Set the KEK to configuration
 # first stage is cleaning any previous run
@@ -147,10 +161,63 @@ if ([ "${tape_state}" != "Illegal logical block" ] && [ "$tape_state" != "Unavai
   exit 1
 fi
 
-# Additionals tests can take place here to prove low level scsicrypto is working.
-# + Set the key to drive and volume
-# + do a tar job
-# + check again volume
+# Verify full 32-byte hexkey sensitivity (embedded 0x00 + byte 31) and legacy
+# 32-character key compatibility directly on the drive before Bareos jobs run.
+hex_key_a="${tmp}/hex-a.key"
+hex_key_b="${tmp}/hex-b.key"
+hex_key_c="${tmp}/hex-c.key"
+leg_key_a="${tmp}/legacy-a.key"
+leg_key_b="${tmp}/legacy-b.key"
+ll_payload="${tmp}/ll-payload.bin"
+ll_readback="${tmp}/ll-readback.bin"
+
+printf 'hexkey:0102030400060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1ffe' >"${hex_key_a}"
+printf 'hexkey:0102030400060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1fff' >"${hex_key_b}"
+printf 'hexkey:0102030400ff0708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1ffe' >"${hex_key_c}"
+printf 'AbCdEfGhIjKlMnOpQrStUvWxYz01234A' >"${leg_key_a}"
+printf 'AbCdEfGhIjKlMnOpQrStUvWxYz01234B' >"${leg_key_b}"
+head -c 4096 /dev/urandom >"${ll_payload}"
+
+/usr/bin/mt -f "${ltodrive}" rewind
+"${mybsc}" -s "${hex_key_a}" "${ltodrive}"
+dd if="${ll_payload}" of="${ltodrive}" bs=4096 count=1 2>/dev/null
+/usr/bin/mt -f "${ltodrive}" weof
+
+# Byte 31 differs (fe vs ff): must fail to decrypt.
+/usr/bin/mt -f "${ltodrive}" rewind
+"${mybsc}" -s "${hex_key_b}" "${ltodrive}"
+if dd if="${ltodrive}" of="${ll_readback}" bs=4096 count=1 2>/dev/null; then
+  printf "Expected read failure when byte 31 of hexkey differs\n"
+  export estat=1
+  exit 1
+fi
+
+# Byte after embedded 0x00 differs (06 vs ff): must fail to decrypt.
+/usr/bin/mt -f "${ltodrive}" rewind
+"${mybsc}" -s "${hex_key_c}" "${ltodrive}"
+if dd if="${ltodrive}" of="${ll_readback}" bs=4096 count=1 2>/dev/null; then
+  printf "Expected read failure when byte after embedded 0x00 in hexkey differs\n"
+  export estat=1
+  exit 1
+fi
+
+# Exact 32-byte hexkey: must decrypt cleanly.
+/usr/bin/mt -f "${ltodrive}" rewind
+"${mybsc}" -s "${hex_key_a}" "${ltodrive}"
+dd if="${ltodrive}" of="${ll_readback}" bs=4096 count=1 2>/dev/null
+cmp -s "${ll_payload}" "${ll_readback}"
+
+# Legacy 32-character ASCII keys keep 31-byte + trailing NUL framing.
+/usr/bin/mt -f "${ltodrive}" rewind
+"${mybsc}" -s "${leg_key_a}" "${ltodrive}"
+dd if="${ll_payload}" of="${ltodrive}" bs=4096 count=1 2>/dev/null
+/usr/bin/mt -f "${ltodrive}" weof
+/usr/bin/mt -f "${ltodrive}" rewind
+"${mybsc}" -s "${leg_key_b}" "${ltodrive}"
+dd if="${ltodrive}" of="${ll_readback}" bs=4096 count=1 2>/dev/null
+cmp -s "${ll_payload}" "${ll_readback}"
+
+"${mybsc}" -c "${ltodrive}"
 reset_eject_drive
 
 # Bareos tests
