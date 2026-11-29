@@ -56,6 +56,9 @@ static void ReadKeyBits(const std::string& keyfile,
                         char* data,
                         size_t sizeof_data)
 {
+  if (sizeof_data <= 1) { TerminateBscrypto(1); }
+  memset(data, 0, sizeof_data);
+
   int kfd = 0;
   if (bstrcmp(keyfile.c_str(), "-")) {
     kfd = 0;
@@ -68,12 +71,13 @@ static void ReadKeyBits(const std::string& keyfile,
       TerminateBscrypto(1);
     }
   }
-  Dmsg1(5, "data size = %zu\n", sizeof_data);
-  if (read(kfd, data, sizeof_data) == 0) {
+  Dmsg1(5, "data size = %" PRIuz "\n", sizeof_data);
+  const ssize_t nread = read(kfd, data, sizeof_data - 1);
+  if (kfd > 0) { close(kfd); }
+  if (nread <= 0) {
     fprintf(stderr, T_("Cannot read from keyfile %s\n"), keyfile.c_str());
     TerminateBscrypto(1);
   }
-  if (kfd > 0) { close(kfd); }
   StripTrailingJunk(data);
   Dmsg1(10, "Key data = %s\n", data);
 }
@@ -110,12 +114,12 @@ static void unwrap_key(char* keydata,
   uint8_t wrapped_passphrase[DEFAULT_PASSPHRASE_LENGTH + 12]{};
   if (Base64ToBin(reinterpret_cast<char*>(wrapped_passphrase),
                   sizeof(wrapped_passphrase), keydata, strlen(keydata))
-      == 0) {
+      <= 0) {
     fprintf(stderr,
             T_("Failed to base64 decode the keydata read from %s, "
                "aborting...\n"),
             keyfile.c_str());
-    TerminateBscrypto(0);
+    TerminateBscrypto(1);
   }
 
   if (auto error
@@ -125,7 +129,7 @@ static void unwrap_key(char* keydata,
             T_("Failed to aes unwrap the keydata read from %s using the "
                "wrap data from %s ERR=%s, aborting...\n"),
             keyfile.c_str(), wrap_keyfile.c_str(), error->c_str());
-    TerminateBscrypto(0);
+    TerminateBscrypto(1);
   }
   keydata[DEFAULT_PASSPHRASE_LENGTH] = '\0';
 }
@@ -400,7 +404,7 @@ int main(int argc, char* const* argv)
     if (bstrcmp(keyfile.c_str(), "-")) {
       kfd = 1;
     } else {
-      kfd = open(keyfile.c_str(), O_WRONLY | O_CREAT, 0644);
+      kfd = open(keyfile.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
       if (kfd < 0) {
         fprintf(stderr, T_("Cannot open keyfile %s\n"), keyfile.c_str());
         free(passphrase);
@@ -412,36 +416,30 @@ int main(int argc, char* const* argv)
       cnt = BinToBase64(keydata, sizeof(keydata),
                         reinterpret_cast<const char*>(wrapped), sizeof(wrapped),
                         true);
-      if (write(kfd, keydata, cnt) != cnt) {
-        fprintf(stderr, T_("Failed to write %d bytes to keyfile %s\n"), cnt,
-                keyfile.c_str());
-      }
     } else if (base64_transform) {
       cnt = BinToBase64(keydata, sizeof(keydata), passphrase,
                         DEFAULT_PASSPHRASE_LENGTH, true);
-      if (write(kfd, keydata, cnt) != cnt) {
-        fprintf(stderr, T_("Failed to write %d bytes to keyfile %s\n"), cnt,
-                keyfile.c_str());
-      }
     } else {
       cnt = DEFAULT_PASSPHRASE_LENGTH;
-      if (write(kfd, passphrase, cnt) != cnt) {
-        fprintf(stderr, T_("Failed to write %d bytes to keyfile %s\n"), cnt,
-                keyfile.c_str());
-      }
+      memcpy(keydata, passphrase, cnt);
+      keydata[cnt] = '\0';
     }
+    free(passphrase);
 
     Dmsg1(10, "Keydata = %s\n", keydata);
 
+    if (write(kfd, keydata, cnt) != cnt) {
+      fprintf(stderr, T_("Failed to write %d bytes to keyfile %s\n"), cnt,
+              keyfile.c_str());
+      if (kfd > 1) { close(kfd); }
+      TerminateBscrypto(1);
+    }
+
     if (kfd > 1) {
       close(kfd);
-    } else {
-      if (write(kfd, "\n", 1) == 0) {
-        free(passphrase);
-        TerminateBscrypto(0);
-      }
+    } else if (write(kfd, "\n", 1) != 1) {
+      TerminateBscrypto(1);
     }
-    free(passphrase);
     TerminateBscrypto(0);
   }
 
@@ -455,7 +453,14 @@ int main(int argc, char* const* argv)
       const size_t len = strnlen(keydata, DEFAULT_PASSPHRASE_LENGTH);
       memcpy(passphrase, keydata, len);
     } else if (base64_transform) {
-      Base64ToBin(passphrase, sizeof(passphrase), keydata, strlen(keydata));
+      if (Base64ToBin(passphrase, sizeof(passphrase), keydata, strlen(keydata))
+          <= 0) {
+        fprintf(stderr,
+                T_("Failed to base64 decode the keydata read from %s, "
+                   "aborting...\n"),
+                keyfile.c_str());
+        TerminateBscrypto(1);
+      }
     } else {
       const size_t len = strnlen(keydata, DEFAULT_PASSPHRASE_LENGTH);
       memcpy(passphrase, keydata, len);

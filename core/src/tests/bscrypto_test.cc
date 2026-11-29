@@ -158,4 +158,31 @@ TEST_F(BscryptoTest, UnwrapsLegacy32CharWrappedKey)
   EXPECT_EQ(show.out, leg_vol);
 }
 
+TEST_F(BscryptoTest, UnwrapWithWrongKekExitsNonZero)
+{
+  const auto kek1 = tmp_dir_ / "kek1.key";
+  const auto kek2 = tmp_dir_ / "kek2.key";
+  const auto wrapped = tmp_dir_ / "wrapped.key";
+
+  ASSERT_EQ(RunBscrypto({"-g", kek1.string()}).exit_code, 0);
+  ASSERT_EQ(RunBscrypto({"-g", kek2.string()}).exit_code, 0);
+  ASSERT_EQ(
+      RunBscrypto({"-g", wrapped.string(), "-w", kek1.string()}).exit_code, 0);
+
+  auto bad = RunBscrypto({"-k", wrapped.string(), "-w", kek2.string()});
+  EXPECT_NE(bad.exit_code, 0);
+}
+
+TEST_F(BscryptoTest, GenerateTruncatesExistingLongerKeyfile)
+{
+  const auto keyfile = tmp_dir_ / "overwrite.key";
+  WriteFile(keyfile, std::string(120, 'X'));
+
+  auto gen = RunBscrypto({"-g", keyfile.string()});
+  ASSERT_EQ(gen.exit_code, 0) << gen.out;
+
+  const std::string content = ReadFile(keyfile);
+  EXPECT_LT(content.size(), 120u);
+}
+
 }  // namespace
