@@ -28,8 +28,11 @@
 #include "lib/ascii_control_characters.h"
 #include "lib/bareos_resource.h"
 #include "stored/butil.h"
+#include "lib/scsi_lli.h"
 #include "lib/util.h"
 #include "lib/version.h"
+
+#include <array>
 
 namespace {
 constexpr bool PrintfCheckAcceptsValidFormats()
@@ -41,6 +44,110 @@ constexpr bool PrintfCheckAcceptsValidFormats()
 }
 
 static_assert(PrintfCheckAcceptsValidFormats());
+
+// Fixed-format current sense (0x70 and 0xF0 with VALID bit set).
+constexpr std::array<uint8_t, 18> kFixedCurrentUa
+    = {0x70, 0x00, 0x06, 0x00, 0x00, 0x00, 0x00, 0x0a, 0x00,
+       0x00, 0x00, 0x00, 0x28, 0x01, 0x00, 0x00, 0x00, 0x00};
+constexpr ScsiSenseInfo kDecodedFixedCurrentUa
+    = DecodeScsiSense(kFixedCurrentUa);
+static_assert(kDecodedFixedCurrentUa.valid);
+static_assert(!kDecodedFixedCurrentUa.deferred);
+static_assert(kDecodedFixedCurrentUa.sense_key == 0x06);
+static_assert(kDecodedFixedCurrentUa.asc == 0x28);
+static_assert(kDecodedFixedCurrentUa.ascq == 0x01);
+static_assert(kDecodedFixedCurrentUa.IsUnitAttention());
+
+constexpr std::array<uint8_t, 18> kFixedValidBitUa
+    = {0xf0, 0x00, 0x06, 0x00, 0x00, 0x00, 0x00, 0x0a, 0x00,
+       0x00, 0x00, 0x00, 0x29, 0x00, 0x00, 0x00, 0x00, 0x00};
+constexpr ScsiSenseInfo kDecodedFixedValidBitUa
+    = DecodeScsiSense(kFixedValidBitUa);
+static_assert(kDecodedFixedValidBitUa.IsUnitAttention());
+static_assert(kDecodedFixedValidBitUa.asc == 0x29);
+
+// Fixed-format deferred sense (0x71): valid, deferred, never UNIT ATTENTION.
+constexpr std::array<uint8_t, 18> kFixedDeferredUa
+    = {0x71, 0x00, 0x06, 0x00, 0x00, 0x00, 0x00, 0x0a, 0x00,
+       0x00, 0x00, 0x00, 0x28, 0x00, 0x00, 0x00, 0x00, 0x00};
+constexpr ScsiSenseInfo kDecodedFixedDeferredUa
+    = DecodeScsiSense(kFixedDeferredUa);
+static_assert(kDecodedFixedDeferredUa.valid);
+static_assert(kDecodedFixedDeferredUa.deferred);
+static_assert(kDecodedFixedDeferredUa.sense_key == 0x06);
+static_assert(!kDecodedFixedDeferredUa.IsUnitAttention());
+
+// Fixed-format truncated additional sense length: avail 10 vs 13 vs 14.
+constexpr std::array<uint8_t, 18> kFixedTruncNoAsc
+    = {0x70, 0x00, 0x06, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00,
+       0x00, 0x00, 0x00, 0x28, 0x01, 0x00, 0x00, 0x00, 0x00};
+constexpr ScsiSenseInfo kDecodedFixedTruncNoAsc
+    = DecodeScsiSense(kFixedTruncNoAsc);
+static_assert(kDecodedFixedTruncNoAsc.valid);
+static_assert(kDecodedFixedTruncNoAsc.asc == 0x00);
+static_assert(kDecodedFixedTruncNoAsc.ascq == 0x00);
+
+constexpr std::array<uint8_t, 18> kFixedTruncAscOnly
+    = {0x70, 0x00, 0x05, 0x00, 0x00, 0x00, 0x00, 0x05, 0x00,
+       0x00, 0x00, 0x00, 0x24, 0x07, 0x00, 0x00, 0x00, 0x00};
+constexpr ScsiSenseInfo kDecodedFixedTruncAscOnly
+    = DecodeScsiSense(kFixedTruncAscOnly);
+static_assert(kDecodedFixedTruncAscOnly.valid);
+static_assert(kDecodedFixedTruncAscOnly.asc == 0x24);
+static_assert(kDecodedFixedTruncAscOnly.ascq == 0x00);
+
+// Descriptor-format current (0x72) and deferred (0x73), plus truncated lengths.
+constexpr std::array<uint8_t, 8> kDescCurrent
+    = {0x72, 0x05, 0x24, 0x02, 0x00, 0x00, 0x00, 0x00};
+constexpr ScsiSenseInfo kDecodedDescCurrent = DecodeScsiSense(kDescCurrent);
+static_assert(kDecodedDescCurrent.valid);
+static_assert(!kDecodedDescCurrent.deferred);
+static_assert(kDecodedDescCurrent.sense_key == 0x05);
+static_assert(kDecodedDescCurrent.asc == 0x24);
+static_assert(kDecodedDescCurrent.ascq == 0x02);
+static_assert(!kDecodedDescCurrent.IsUnitAttention());
+
+constexpr std::array<uint8_t, 4> kDescDeferredUa = {0x73, 0x06, 0x28, 0x00};
+constexpr ScsiSenseInfo kDecodedDescDeferredUa
+    = DecodeScsiSense(kDescDeferredUa);
+static_assert(kDecodedDescDeferredUa.valid);
+static_assert(kDecodedDescDeferredUa.deferred);
+static_assert(!kDecodedDescDeferredUa.IsUnitAttention());
+
+constexpr std::array<uint8_t, 2> kDescKeyOnly = {0x72, 0x06};
+constexpr ScsiSenseInfo kDecodedDescKeyOnly = DecodeScsiSense(kDescKeyOnly);
+static_assert(kDecodedDescKeyOnly.IsUnitAttention());
+static_assert(kDecodedDescKeyOnly.asc == 0x00);
+static_assert(kDecodedDescKeyOnly.ascq == 0x00);
+
+constexpr std::array<uint8_t, 3> kDescKeyAndAsc = {0x72, 0x06, 0x28};
+constexpr ScsiSenseInfo kDecodedDescKeyAndAsc = DecodeScsiSense(kDescKeyAndAsc);
+static_assert(kDecodedDescKeyAndAsc.IsUnitAttention());
+static_assert(kDecodedDescKeyAndAsc.asc == 0x28);
+static_assert(kDecodedDescKeyAndAsc.ascq == 0x00);
+
+// Descriptor-format with reserved bit 7 set (0xF2/0xF3), empty, or too short.
+constexpr std::array<uint8_t, 4> kDescBit7Current = {0xf2, 0x06, 0x28, 0x00};
+constexpr std::array<uint8_t, 4> kDescBit7Deferred = {0xf3, 0x06, 0x28, 0x00};
+constexpr std::array<uint8_t, 1> kDescTooShort = {0x72};
+constexpr std::array<uint8_t, 2> kFixedTooShort = {0x70, 0x00};
+constexpr std::array<uint8_t, 4> kUnknownSense = {0x00, 0x06, 0x28, 0x00};
+static_assert(!DecodeScsiSense({}).valid);
+static_assert(!DecodeScsiSense(kDescBit7Current).valid);
+static_assert(!DecodeScsiSense(kDescBit7Deferred).valid);
+static_assert(!DecodeScsiSense(kDescTooShort).valid);
+static_assert(!DecodeScsiSense(kFixedTooShort).valid);
+static_assert(!DecodeScsiSense(kUnknownSense).valid);
+
+// UNIT ATTENTION retry predicate checks.
+static_assert(ShouldRetryScsiUnitAttention(kDecodedFixedCurrentUa, 0));
+static_assert(ShouldRetryScsiUnitAttention(kDecodedFixedCurrentUa, 2));
+static_assert(!ShouldRetryScsiUnitAttention(kDecodedFixedCurrentUa,
+                                            kMaxScsiUnitAttentionRetries));
+static_assert(!ShouldRetryScsiUnitAttention(kDecodedFixedDeferredUa, 0));
+static_assert(!ShouldRetryScsiUnitAttention(kDecodedDescDeferredUa, 0));
+static_assert(!ShouldRetryScsiUnitAttention(kDecodedDescCurrent, 0));
+static_assert(!ShouldRetryScsiUnitAttention(ScsiSenseInfo{}, 0));
 }  // namespace
 
 TEST(BStringList, ConstructorsTest)

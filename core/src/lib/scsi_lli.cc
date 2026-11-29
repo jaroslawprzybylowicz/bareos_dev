@@ -2,7 +2,7 @@
    BAREOS® - Backup Archiving REcovery Open Sourced
 
    Copyright (C) 2011-2012 Planets Communications B.V.
-   Copyright (C) 2013-2024 Bareos GmbH & Co. KG
+   Copyright (C) 2013-2026 Bareos GmbH & Co. KG
 
    This program is Free Software; you can redistribute it and/or
    modify it under the terms of version three of the GNU Affero General Public
@@ -49,6 +49,78 @@
 #      define SIOC_REQSENSE _IOR('C', 0x02, SCSI_PAGE_SENSE)
 #    endif
 
+static void LogLinuxSgIoFailure(int fd,
+                                const char* device_name,
+                                const sg_io_hdr_t& io_hdr,
+                                const ScsiSenseInfo& sense)
+{
+  const char* dev = device_name ? device_name : "(null)";
+  if (sense.valid) {
+    e_msg(__FILE__, __LINE__, M_ERROR, 0,
+          T_("SG_IO on %s (fd %d) failed: info 0x%02x mask status 0x%02x "
+             "msg status 0x%02x host status 0x%02x driver status 0x%02x "
+             "sense (%s) key 0x%02x asc 0x%02x ascq 0x%02x\n"),
+          dev, fd, io_hdr.info, io_hdr.masked_status, io_hdr.msg_status,
+          io_hdr.host_status, io_hdr.driver_status,
+          sense.deferred ? "deferred" : "current", sense.sense_key, sense.asc,
+          sense.ascq);
+  } else {
+    e_msg(__FILE__, __LINE__, M_ERROR, 0,
+          T_("SG_IO on %s (fd %d) failed: info 0x%02x mask status 0x%02x "
+             "msg status 0x%02x host status 0x%02x driver status 0x%02x\n"),
+          dev, fd, io_hdr.info, io_hdr.masked_status, io_hdr.msg_status,
+          io_hdr.host_status, io_hdr.driver_status);
+  }
+}
+
+struct LinuxSgIoResult {
+  bool ok{false};
+  bool ioctl_failed{false};
+  sg_io_hdr_t io_hdr{};
+  ScsiSenseInfo sense{};
+};
+
+static LinuxSgIoResult ExecuteLinuxSgIo(int fd,
+                                        void* cdb,
+                                        unsigned int cdb_len,
+                                        void* cmd_page,
+                                        unsigned int cmd_page_len,
+                                        int direction)
+{
+  LinuxSgIoResult result;
+  SCSI_PAGE_SENSE sense;
+
+  memset(&sense, 0, sizeof(sense));
+  result.io_hdr.interface_id = 'S';
+  result.io_hdr.cmd_len = cdb_len;
+  result.io_hdr.mx_sb_len = sizeof(sense);
+  result.io_hdr.dxfer_direction = direction;
+  result.io_hdr.dxfer_len = cmd_page_len;
+  result.io_hdr.dxferp = (char*)cmd_page;
+  result.io_hdr.cmdp = (unsigned char*)cdb;
+  result.io_hdr.sbp = (unsigned char*)&sense;
+
+  if (ioctl(fd, SG_IO, &result.io_hdr) < 0) {
+    BErrNo be;
+
+    Emsg2(M_ERROR, 0, T_("Unable to perform SG_IO ioctl on fd %d: ERR=%s\n"),
+          fd, be.bstrerror());
+    result.ioctl_failed = true;
+    return result;
+  }
+
+  if ((result.io_hdr.info & SG_INFO_OK_MASK) != SG_INFO_OK) {
+    const std::size_t sense_len
+        = std::min<std::size_t>(result.io_hdr.sb_len_wr, sizeof(sense));
+    result.sense = DecodeScsiSense(
+        {reinterpret_cast<const uint8_t*>(&sense), sense_len});
+    return result;
+  }
+
+  result.ok = true;
+  return result;
+}
+
 // Core interface function to lowlevel SCSI interface.
 static inline bool do_scsi_cmd_page([[maybe_unused]] int fd,
                                     const char* device_name,
@@ -58,11 +130,7 @@ static inline bool do_scsi_cmd_page([[maybe_unused]] int fd,
                                     unsigned int cmd_page_len,
                                     int direction)
 {
-  int rc;
-  sg_io_hdr_t io_hdr;
-  SCSI_PAGE_SENSE sense;
   bool opened_device = false;
-  bool retval = false;
 
   // See if we need to open the device_name or if we got an open filedescriptor.
   if (fd == -1) {
@@ -77,38 +145,28 @@ static inline bool do_scsi_cmd_page([[maybe_unused]] int fd,
     opened_device = true;
   }
 
-  memset(&sense, 0, sizeof(sense));
-  memset(&io_hdr, 0, sizeof(io_hdr));
-  io_hdr.interface_id = 'S';
-  io_hdr.cmd_len = cdb_len;
-  io_hdr.mx_sb_len = sizeof(sense);
-  io_hdr.dxfer_direction = direction;
-  io_hdr.dxfer_len = cmd_page_len;
-  io_hdr.dxferp = (char*)cmd_page;
-  io_hdr.cmdp = (unsigned char*)cdb;
-  io_hdr.sbp = (unsigned char*)&sense;
-
-  rc = ioctl(fd, SG_IO, &io_hdr);
-  if (rc < 0) {
-    BErrNo be;
-
-    Emsg2(M_ERROR, 0, T_("Unable to perform SG_IO ioctl on fd %d: ERR=%s\n"),
-          fd, be.bstrerror());
-    goto bail_out;
+  bool retval = false;
+  for (int attempt = 0; attempt <= kMaxScsiUnitAttentionRetries; ++attempt) {
+    const LinuxSgIoResult res
+        = ExecuteLinuxSgIo(fd, cdb, cdb_len, cmd_page, cmd_page_len, direction);
+    if (res.ok) {
+      retval = true;
+      break;
+    }
+    if (res.ioctl_failed) { break; }
+    if (res.io_hdr.host_status == 0
+        && res.io_hdr.masked_status == CHECK_CONDITION
+        && ShouldRetryScsiUnitAttention(res.sense, attempt)) {
+      Dmsg3(100,
+            "SCSI UNIT ATTENTION (SK=0x%02x ASC=0x%02x ASCQ=0x%02x), "
+            "retrying\n",
+            res.sense.sense_key, res.sense.asc, res.sense.ascq);
+      continue;
+    }
+    LogLinuxSgIoFailure(fd, device_name, res.io_hdr, res.sense);
+    break;
   }
 
-  if ((io_hdr.info & SG_INFO_OK_MASK) != SG_INFO_OK) {
-    Emsg3(M_ERROR, 0,
-          T_("Failed with info 0x%02x mask status 0x%02x msg status 0x%02x\n"),
-          io_hdr.info, io_hdr.masked_status, io_hdr.msg_status);
-    Emsg2(M_ERROR, 0, T_("     host status 0x%02x driver status 0x%02x\n"),
-          io_hdr.host_status, io_hdr.driver_status);
-    goto bail_out;
-  }
-
-  retval = true;
-
-bail_out:
   // See if we opened the device in this function, if so close it.
   if (opened_device) { close(fd); }
 
