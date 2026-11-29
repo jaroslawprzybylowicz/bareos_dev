@@ -49,7 +49,32 @@
 #      define SIOC_REQSENSE _IOR('C', 0x02, SCSI_PAGE_SENSE)
 #    endif
 
+static void LogLinuxSgIoFailure(int fd,
+                                const char* device_name,
+                                const sg_io_hdr_t& io_hdr,
+                                const ScsiSenseInfo& sense)
+{
+  const char* dev = device_name ? device_name : "(null)";
+  if (sense.valid) {
+    e_msg(__FILE__, __LINE__, M_ERROR, 0,
+          T_("SG_IO on %s (fd %d) failed: info 0x%02x mask status 0x%02x "
+             "msg status 0x%02x host status 0x%02x driver status 0x%02x "
+             "sense (%s) key 0x%02x asc 0x%02x ascq 0x%02x\n"),
+          dev, fd, io_hdr.info, io_hdr.masked_status, io_hdr.msg_status,
+          io_hdr.host_status, io_hdr.driver_status,
+          sense.deferred ? "deferred" : "current", sense.sense_key, sense.asc,
+          sense.ascq);
+  } else {
+    e_msg(__FILE__, __LINE__, M_ERROR, 0,
+          T_("SG_IO on %s (fd %d) failed: info 0x%02x mask status 0x%02x "
+             "msg status 0x%02x host status 0x%02x driver status 0x%02x\n"),
+          dev, fd, io_hdr.info, io_hdr.masked_status, io_hdr.msg_status,
+          io_hdr.host_status, io_hdr.driver_status);
+  }
+}
+
 static bool ExecuteLinuxSgIo(int fd,
+                             const char* device_name,
                              void* cdb,
                              unsigned int cdb_len,
                              void* cmd_page,
@@ -79,11 +104,11 @@ static bool ExecuteLinuxSgIo(int fd,
   }
 
   if ((io_hdr.info & SG_INFO_OK_MASK) != SG_INFO_OK) {
-    Emsg3(M_ERROR, 0,
-          T_("Failed with info 0x%02x mask status 0x%02x msg status 0x%02x\n"),
-          io_hdr.info, io_hdr.masked_status, io_hdr.msg_status);
-    Emsg2(M_ERROR, 0, T_("     host status 0x%02x driver status 0x%02x\n"),
-          io_hdr.host_status, io_hdr.driver_status);
+    const std::size_t sense_len
+        = std::min<std::size_t>(io_hdr.sb_len_wr, sizeof(sense));
+    const ScsiSenseInfo decoded = DecodeScsiSense(
+        {reinterpret_cast<const uint8_t*>(&sense), sense_len});
+    LogLinuxSgIoFailure(fd, device_name, io_hdr, decoded);
     return false;
   }
 
@@ -114,8 +139,8 @@ static inline bool do_scsi_cmd_page([[maybe_unused]] int fd,
     opened_device = true;
   }
 
-  const bool retval
-      = ExecuteLinuxSgIo(fd, cdb, cdb_len, cmd_page, cmd_page_len, direction);
+  const bool retval = ExecuteLinuxSgIo(fd, device_name, cdb, cdb_len, cmd_page,
+                                       cmd_page_len, direction);
 
   // See if we opened the device in this function, if so close it.
   if (opened_device) { close(fd); }
