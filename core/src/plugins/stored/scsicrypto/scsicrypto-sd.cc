@@ -63,9 +63,8 @@
 #include "stored/stored_jcr_impl.h"
 #include "stored/stored.h"
 #include "lib/berrno.h"
-#include "lib/crypto_wrap.h"
+#include "lib/passphrase.h"
 #include "lib/scsi_crypto.h"
-#include "lib/base64.h"
 
 #include <set>
 
@@ -304,8 +303,7 @@ static bRC do_set_scsi_encryption_key(void* value)
   DeviceControlRecord* dcr;
   Device* dev;
   DeviceResource* device_resource;
-  DirectorResource* director;
-  char StoredVolEncrKey[MAX_NAME_LENGTH];
+  char StoredVolEncrKey[MAX_NAME_LENGTH]{};
   char VolEncrKey[MAX_NAME_LENGTH]{};
 
   // Unpack the arguments passed in.
@@ -328,7 +326,6 @@ static bRC do_set_scsi_encryption_key(void* value)
   // See if device_resource supports hardware encryption.
   if (!device_resource->drive_crypto_enabled) { return bRC_OK; }
 
-  *StoredVolEncrKey = '\0';
   if (!GetVolumeEncryptionKey(dcr, StoredVolEncrKey)) {
     Dmsg0(debuglevel, "scsicrypto-sd: Could not GetVolumeEncryptionKey!\n");
 
@@ -351,37 +348,26 @@ static bRC do_set_scsi_encryption_key(void* value)
     return bRC_OK;
   }
 
-  /* The key passed from the director to the storage daemon is always base64
-   * encoded. */
-  Base64ToBin(VolEncrKey, sizeof(VolEncrKey), StoredVolEncrKey,
-              strlen(StoredVolEncrKey));
-
-  /* See if we have an key encryption key in the config then the passed key
-   * has been wrapped using RFC3394 key wrapping. We first copy the current
-   * wrapped key into a temporary variable for unwrapping. */
-  if (dcr->jcr && dcr->jcr->sd_impl->director) {
-    director = dcr->jcr->sd_impl->director;
-    if (director->keyencrkey.value) {
-      char WrappedVolEncrKey[MAX_NAME_LENGTH];
-
-      memcpy(WrappedVolEncrKey, VolEncrKey, MAX_NAME_LENGTH);
-      memset(VolEncrKey, 0, MAX_NAME_LENGTH);
-
-      if (auto error = AesUnwrap((unsigned char*)director->keyencrkey.value,
-                                 DEFAULT_PASSPHRASE_LENGTH / 8,
-                                 (unsigned char*)WrappedVolEncrKey,
-                                 (unsigned char*)VolEncrKey)) {
-        Dmsg1(tracelevel,
-              "scsicrypto-sd: Failed to unwrap encryption key using %s\n",
-              director->keyencrkey.value);
-        Emsg1(M_ERROR, 0,
-              "scsicrypto-sd: Failed to unwrap encryption key, "
-              "probably wrong KeyEncryptionKey in config (ERR=%s)\n",
-              error->c_str());
-        return bRC_Error;
-      }
-    }
+  std::optional<std::string_view> kek;
+  if (dcr->jcr && dcr->jcr->sd_impl->director
+      && dcr->jcr->sd_impl->director->keyencrkey.value) {
+    kek = dcr->jcr->sd_impl->director->keyencrkey.value;
   }
+
+  std::string plain_key;
+  if (auto error = DecodeScsiVolumeKey(StoredVolEncrKey, kek, plain_key)) {
+    if (kek) {
+      Dmsg1(tracelevel,
+            "scsicrypto-sd: Failed to unwrap encryption key using %s\n",
+            kek->data());
+    }
+    Emsg1(M_ERROR, 0,
+          "scsicrypto-sd: Failed to unwrap encryption key, "
+          "probably wrong KeyEncryptionKey in config (ERR=%s)\n",
+          error->c_str());
+    return bRC_Error;
+  }
+  bstrncpy(VolEncrKey, plain_key.c_str(), sizeof(VolEncrKey));
 
   Dmsg0(debuglevel, "scsicrypto-sd: Loading new crypto key\n");
   Dmsg1(tracelevel, "scsicrypto-sd: Loading new crypto key %s\n", VolEncrKey);

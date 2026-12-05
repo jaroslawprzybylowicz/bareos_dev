@@ -32,6 +32,7 @@
 
 static void IndentStatusMsg(POOLMEM*& status, const char* msg, int indent);
 
+#include "lib/passphrase.h"
 #include "lib/scsi_crypto.h"
 
 #ifdef HAVE_LOWLEVEL_SCSI_INTERFACE
@@ -64,12 +65,20 @@ bool ClearScsiEncryptionKey(int fd, const char* device_name)
  * - SPOUT Security Protocol OUT SCSI CDB. (0xB5)
  * - SPOUT Set Data Encryption Page (0x10).
  */
-bool SetScsiEncryptionKey(int fd, const char* device_name, char* encryption_key)
+bool SetScsiEncryptionKey(int fd,
+                          const char* device_name,
+                          const char* encryption_key)
 {
-  if (!encryption_key) { return false; }
+  auto decoded_key
+      = encryption_key ? DecodeScsiEncryptionKey(encryption_key) : std::nullopt;
+  if (!decoded_key) {
+    Emsg0(M_ERROR, 0, T_("Invalid SCSI encryption key format or length\n"));
+    return false;
+  }
 
-  auto page = BuildSetDataEncryptionPage(
-      {encryption_key, strnlen(encryption_key, SPP_KEY_LENGTH - 1)});
+  static_assert(SPP_KEY_LENGTH == kScsiKeyByteLength);
+  auto page = BuildSetDataEncryptionPage(*decoded_key);
+  OPENSSL_cleanse(decoded_key->data(), decoded_key->size());
   auto cdb
       = BuildScsiSecurityCdb(SCSI_SPOUT_OPCODE, SPOUT_SET_DATA_ENCRYPTION_PAGE,
                              static_cast<uint32_t>(page.size()));
@@ -498,7 +507,7 @@ bool IsScsiEncryptionEnabled(int fd, const char* device_name)
 
 bool ClearScsiEncryptionKey(int, const char*) { return false; }
 
-bool SetScsiEncryptionKey(int, const char*, char*) { return false; }
+bool SetScsiEncryptionKey(int, const char*, const char*) { return false; }
 
 int GetScsiDriveEncryptionStatus(int, const char*, POOLMEM*& status, int indent)
 {

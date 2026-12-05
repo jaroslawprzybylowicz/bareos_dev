@@ -28,6 +28,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <string_view>
 
 /* clang-format off */
@@ -407,6 +408,21 @@ BuildClearDataEncryptionPage(uint8_t algorithm_index = 0x01) noexcept
 }
 
 constexpr std::array<uint8_t, kSppPageSdeHeaderLength + SPP_KEY_LENGTH>
+BuildSetDataEncryptionPage(std::span<const uint8_t, SPP_KEY_LENGTH> raw_key,
+                           uint8_t algorithm_index = 0x01) noexcept
+{
+  std::array<uint8_t, kSppPageSdeHeaderLength + SPP_KEY_LENGTH> page{};
+  const auto header = BuildDataEncryptionPageHeader(
+      kSppPageSdeHeaderLength + SPP_KEY_LENGTH - 4, SPP_ENCR_MODE_ENCRYPT,
+      SPP_DECR_MODE_MIXED, algorithm_index, SPP_KEY_LENGTH);
+  for (std::size_t i = 0; i < header.size(); ++i) { page[i] = header[i]; }
+  for (std::size_t i = 0; i < SPP_KEY_LENGTH; ++i) {
+    page[kSppPageSdeHeaderLength + i] = raw_key[i];
+  }
+  return page;
+}
+
+constexpr std::array<uint8_t, kSppPageSdeHeaderLength + SPP_KEY_LENGTH>
 BuildSetDataEncryptionPage(std::string_view key,
                            uint8_t algorithm_index = 0x01) noexcept
 {
@@ -425,7 +441,9 @@ BuildSetDataEncryptionPage(std::string_view key,
 }
 
 bool ClearScsiEncryptionKey(int fd, const char* device);
-bool SetScsiEncryptionKey(int fd, const char* device, char* encryption_key);
+bool SetScsiEncryptionKey(int fd,
+                          const char* device,
+                          const char* encryption_key);
 int GetScsiDriveEncryptionStatus(int fd,
                                  const char* device_name,
                                  POOLMEM*& status,

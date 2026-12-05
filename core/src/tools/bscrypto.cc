@@ -36,10 +36,8 @@
 #include "include/bareos.h"
 #include "lib/cli.h"
 #include "lib/crypto_cache.h"
-#include "lib/crypto_wrap.h"
 #include "lib/passphrase.h"
 #include "lib/scsi_crypto.h"
-#include "lib/base64.h"
 
 
 static void TerminateBscrypto(int exitcode)
@@ -56,6 +54,9 @@ static void ReadKeyBits(const std::string& keyfile,
                         char* data,
                         size_t sizeof_data)
 {
+  if (sizeof_data <= 1) { TerminateBscrypto(1); }
+  memset(data, 0, sizeof_data);
+
   int kfd = 0;
   if (bstrcmp(keyfile.c_str(), "-")) {
     kfd = 0;
@@ -68,73 +69,49 @@ static void ReadKeyBits(const std::string& keyfile,
       TerminateBscrypto(1);
     }
   }
-  Dmsg1(5, "data size = %zu\n", sizeof_data);
-  if (read(kfd, data, sizeof_data) == 0) {
+  Dmsg1(5, "data size = %" PRIuz "\n", sizeof_data);
+  const ssize_t nread = read(kfd, data, sizeof_data - 1);
+  if (kfd > 0) { close(kfd); }
+  if (nread <= 0) {
     fprintf(stderr, T_("Cannot read from keyfile %s\n"), keyfile.c_str());
     TerminateBscrypto(1);
   }
-  if (kfd > 0) { close(kfd); }
   StripTrailingJunk(data);
   Dmsg1(10, "Key data = %s\n", data);
 }
 
 static void wrap_key(const std::string& wrap_keyfile,
-                     const char* passphrase,
-                     char* keydata,
-                     size_t keydata_len)
+                     std::string_view plain_key,
+                     char* b64_out,
+                     size_t b64_size)
 {
-  char wrapdata[64];
-  memset(wrapdata, 0, sizeof(wrapdata));
+  char wrapdata[MAX_NAME_LENGTH]{};
   ReadKeyBits(wrap_keyfile, wrapdata, sizeof(wrapdata));
 
-  memset(keydata, 0, keydata_len);
   if (auto error
-      = AesWrap((unsigned char*)wrapdata, DEFAULT_PASSPHRASE_LENGTH / 8,
-                (unsigned char*)passphrase, (unsigned char*)keydata)) {
+      = EncodeScsiVolumeKey(plain_key, wrapdata, b64_out, b64_size)) {
     fprintf(stderr, T_("Cannot wrap passphrase ERR=%s\n"), error->c_str());
     TerminateBscrypto(1);
   }
 }
 
 static void unwrap_key(char* keydata,
+                       size_t keydata_size,
                        const std::string& keyfile,
                        const std::string& wrap_keyfile)
 {
-  char wrapdata[64];
-  memset(wrapdata, 0, sizeof(wrapdata));
+  char wrapdata[MAX_NAME_LENGTH]{};
   ReadKeyBits(wrap_keyfile, wrapdata, sizeof(wrapdata));
 
-  /* A wrapped key is base64 encoded after it was wrapped so first
-   * convert it from base64 to bin. As we first go from base64 to bin
-   * and the Base64ToBin has a check if the decoded string will fit
-   * we need to allocate some more bytes for the decoded buffer to be
-   * sure it will fit. */
-  size_t length = DEFAULT_PASSPHRASE_LENGTH + 12;
-  char* wrapped_passphrase = (char*)malloc(length);
-  memset(wrapped_passphrase, 0, length);
-  if (Base64ToBin(wrapped_passphrase, length, keydata, strlen(keydata)) == 0) {
-    fprintf(stderr,
-            T_("Failed to base64 decode the keydata read from %s, "
-               "aborting...\n"),
-            keyfile.c_str());
-    free(wrapped_passphrase);
-    TerminateBscrypto(0);
-  }
-
-  length = DEFAULT_PASSPHRASE_LENGTH;
-
-  if (auto error = AesUnwrap((unsigned char*)wrapdata, length / 8,
-                             (unsigned char*)wrapped_passphrase,
-                             (unsigned char*)keydata)) {
+  std::string unwrapped;
+  if (auto error = DecodeScsiVolumeKey(keydata, wrapdata, unwrapped)) {
     fprintf(stderr,
             T_("Failed to aes unwrap the keydata read from %s using the "
                "wrap data from %s ERR=%s, aborting...\n"),
             keyfile.c_str(), wrap_keyfile.c_str(), error->c_str());
-    free(wrapped_passphrase);
-    TerminateBscrypto(0);
+    TerminateBscrypto(1);
   }
-  keydata[DEFAULT_PASSPHRASE_LENGTH] = '\0';
-  free(wrapped_passphrase);
+  bstrncpy(keydata, unwrapped.c_str(), keydata_size);
 }
 
 int main(int argc, char* const* argv)
@@ -385,32 +362,14 @@ int main(int argc, char* const* argv)
   }
 
 
-  char keydata[64];
-  memset(keydata, 0, sizeof(keydata));
-  /* Generate a new passphrase allow it to be wrapped using the given wrapkey
-   * and base64 if specified or when wrapped. */
-  int length = DEFAULT_PASSPHRASE_LENGTH;
+  char keydata[MAX_NAME_LENGTH]{};
+  /* Generate a new encryption key and allow it to be wrapped using the given
+   * wrapkey and base64 encoded if specified or when wrapped. */
   if (generate_passphrase) {
-    int cnt;
-    char* passphrase;
+    auto hex_key = GenerateCryptoHexKey();
+    if (!hex_key) { TerminateBscrypto(1); }
 
-    passphrase = generate_crypto_passphrase(DEFAULT_PASSPHRASE_LENGTH);
-    if (!passphrase) { TerminateBscrypto(1); }
-
-    Dmsg1(10, T_("Generated passphrase = %.*s\n"), DEFAULT_PASSPHRASE_LENGTH,
-          passphrase);
-
-    // See if we need to wrap the passphrase.
-    if (wrapped_keys) {
-      wrap_key(wrap_keyfile, passphrase, keydata, sizeof(keydata));
-      ASSERT(strlen(keydata) <= sizeof(keydata));
-      length = DEFAULT_PASSPHRASE_LENGTH + 8;
-      free(passphrase);
-      passphrase = (char*)malloc(length);
-      memcpy(passphrase, keydata, length);
-    } else {
-      length = DEFAULT_PASSPHRASE_LENGTH;
-    }
+    Dmsg1(10, T_("Generated passphrase = %s\n"), hex_key->c_str());
 
     /* See where to write the key.
      * - == stdout */
@@ -418,76 +377,65 @@ int main(int argc, char* const* argv)
     if (bstrcmp(keyfile.c_str(), "-")) {
       kfd = 1;
     } else {
-      kfd = open(keyfile.c_str(), O_WRONLY | O_CREAT, 0644);
+      kfd = open(keyfile.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
       if (kfd < 0) {
         fprintf(stderr, T_("Cannot open keyfile %s\n"), keyfile.c_str());
-        free(passphrase);
         TerminateBscrypto(1);
       }
     }
 
-    if (base64_transform || wrapped_keys) {
-      cnt = BinToBase64(keydata, sizeof(keydata), passphrase, length, true);
-      if (write(kfd, keydata, cnt) != cnt) {
-        fprintf(stderr, T_("Failed to write %d bytes to keyfile %s\n"), cnt,
-                keyfile.c_str());
+    if (wrapped_keys) {
+      wrap_key(wrap_keyfile, *hex_key, keydata, sizeof(keydata));
+    } else if (base64_transform) {
+      if (auto error = EncodeScsiVolumeKey(*hex_key, std::nullopt, keydata,
+                                           sizeof(keydata))) {
+        fprintf(stderr, T_("Cannot encode passphrase ERR=%s\n"),
+                error->c_str());
+        if (kfd > 1) { close(kfd); }
+        TerminateBscrypto(1);
       }
     } else {
-      cnt = DEFAULT_PASSPHRASE_LENGTH;
-      if (write(kfd, passphrase, cnt) != cnt) {
-        fprintf(stderr, T_("Failed to write %d bytes to keyfile %s\n"), cnt,
-                keyfile.c_str());
-      }
+      bstrncpy(keydata, hex_key->c_str(), sizeof(keydata));
     }
 
+    const int cnt = static_cast<int>(strlen(keydata));
     Dmsg1(10, "Keydata = %s\n", keydata);
+
+    if (write(kfd, keydata, cnt) != cnt) {
+      fprintf(stderr, T_("Failed to write %d bytes to keyfile %s\n"), cnt,
+              keyfile.c_str());
+      if (kfd > 1) { close(kfd); }
+      TerminateBscrypto(1);
+    }
 
     if (kfd > 1) {
       close(kfd);
-    } else {
-      if (write(kfd, "\n", 1) == 0) {
-        free(passphrase);
-        TerminateBscrypto(0);
-      }
+    } else if (write(kfd, "\n", 1) != 1) {
+      TerminateBscrypto(1);
     }
-    free(passphrase);
     TerminateBscrypto(0);
   }
 
   if (show_keydata) {
     ReadKeyBits(keyfile, keydata, sizeof(keydata));
-    char* passphrase;
 
-    // See if we need to unwrap the passphrase.
     if (wrapped_keys) {
-      unwrap_key(keydata, keyfile, wrap_keyfile);
-      length = strnlen(keydata, length);
-      passphrase = (char*)calloc(length, 1);
-      memcpy(passphrase, keydata, length);
-    } else {
-      if (base64_transform) {
-        /* As we first go from base64 to bin and the Base64ToBin has a check
-         * if the decoded string will fit we need to allocate some more bytes
-         * for the decoded buffer to be sure it will fit. */
-        length = DEFAULT_PASSPHRASE_LENGTH + 4;
-        passphrase = (char*)calloc(length, 1);
-        Base64ToBin(passphrase, length, keydata, strlen(keydata));
-      } else {
-        length = DEFAULT_PASSPHRASE_LENGTH;
-        // do not use bstrncpy here since it copies a 31 characters and appends
-        // a terminating NUL whereas passphrase is not a cstring and consists
-        // of 32 copied characters of keydata
-        length = strnlen(keydata, length);
-        passphrase = (char*)calloc(length, 1);
-        memcpy(passphrase, keydata, length);
+      unwrap_key(keydata, sizeof(keydata), keyfile, wrap_keyfile);
+    } else if (base64_transform) {
+      std::string decoded;
+      if (auto error = DecodeScsiVolumeKey(keydata, std::nullopt, decoded)) {
+        fprintf(stderr,
+                T_("Failed to base64 decode the keydata read from %s, "
+                   "aborting...\n"),
+                keyfile.c_str());
+        TerminateBscrypto(1);
       }
+      bstrncpy(keydata, decoded.c_str(), sizeof(keydata));
     }
 
-    Dmsg1(10, "Unwrapped passphrase = %.*s\n", DEFAULT_PASSPHRASE_LENGTH,
-          passphrase);
-    fprintf(stdout, T_("%.*s\n"), DEFAULT_PASSPHRASE_LENGTH, passphrase);
+    Dmsg1(10, "Unwrapped passphrase = %s\n", keydata);
+    fprintf(stdout, T_("%s\n"), keydata);
 
-    free(passphrase);
     TerminateBscrypto(0);
   }
 
@@ -518,7 +466,9 @@ int main(int argc, char* const* argv)
   if (set_encryption) {
     ReadKeyBits(keyfile, keydata, sizeof(keydata));
 
-    if (wrapped_keys) { unwrap_key(keydata, keyfile, wrap_keyfile); }
+    if (wrapped_keys) {
+      unwrap_key(keydata, sizeof(keydata), keyfile, wrap_keyfile);
+    }
 
     Dmsg1(10, "keydata: %s\n", keydata);
     if (SetScsiEncryptionKey(-1, device_name.c_str(), keydata)) {

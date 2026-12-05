@@ -18,7 +18,6 @@
    Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA
    02110-1301, USA.
 */
-#include "lib/crypto_wrap.h"
 #include "lib/passphrase.h"
 #include "cats/cats.h"
 #include "dird_conf.h"
@@ -47,43 +46,23 @@ namespace directordaemon {
 
 bool GenerateNewEncryptionKey(UaContext* ua, MediaDbRecord* mr)
 {
-  int length;
-  char* passphrase;
-
-  passphrase = generate_crypto_passphrase(DEFAULT_PASSPHRASE_LENGTH);
-  if (!passphrase) {
+  auto hex_key = GenerateCryptoHexKey();
+  if (!hex_key) {
     ua->ErrorMsg(
         T_("Failed to generate new encryption passphrase for Volume %s.\n"),
         mr->VolumeName);
     return false;
   }
 
-  // See if we need to wrap the passphrase.
-  if (me->keyencrkey.value) {
-    char* wrapped_passphrase;
+  std::optional<std::string_view> kek;
+  if (me->keyencrkey.value) { kek = me->keyencrkey.value; }
 
-    length = DEFAULT_PASSPHRASE_LENGTH + 8;
-    wrapped_passphrase = (char*)malloc(length);
-    memset(wrapped_passphrase, 0, length);
-    if (auto error = AesWrap(
-            (unsigned char*)me->keyencrkey.value, DEFAULT_PASSPHRASE_LENGTH / 8,
-            (unsigned char*)passphrase, (unsigned char*)wrapped_passphrase)) {
-      ua->ErrorMsg(T_("Failed to wrap passphrase ERR=%s.\n"), error->c_str());
-      free(passphrase);
-      free(wrapped_passphrase);
-      return false;
-    }
-
-    free(passphrase);
-    passphrase = wrapped_passphrase;
-  } else {
-    length = DEFAULT_PASSPHRASE_LENGTH;
+  if (auto error
+      = EncodeScsiVolumeKey(*hex_key, kek, mr->EncrKey, sizeof(mr->EncrKey))) {
+    ua->ErrorMsg(T_("Failed to wrap passphrase ERR=%s.\n"), error->c_str());
+    return false;
   }
 
-  // The passphrase is always base64 encoded.
-  BinToBase64(mr->EncrKey, sizeof(mr->EncrKey), passphrase, length, true);
-
-  free(passphrase);
   return true;
 }
 }  // namespace directordaemon

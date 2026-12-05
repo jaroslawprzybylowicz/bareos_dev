@@ -427,6 +427,8 @@ bareos_add_test(
 
 bareos_add_test(job_control_record LINK_LIBRARIES Bareos::Lib GTest::gtest_main)
 
+bareos_add_test(passphrase_test LINK_LIBRARIES Bareos::Lib GTest::gtest_main)
+
 bareos_add_test(
   restore_stream_support_test LINK_LIBRARIES Bareos::Lib Bareos::Findlib
                                              GTest::gtest_main
@@ -501,6 +503,12 @@ bareos_add_test(
 )
 
 if(NOT HAVE_WIN32)
+  if(TARGET bscrypto)
+    bareos_add_test(bscrypto_test LINK_LIBRARIES Bareos::Lib GTest::gtest_main)
+    target_compile_definitions(
+      bscrypto_test PRIVATE "-DBSCRYPTO_BIN=\"$<TARGET_FILE:bscrypto>\""
+    )
+  endif()
   bareos_add_test(fvec LINK_LIBRARIES GTest::gtest_main)
   bareos_add_test(
     dedupable_util_test LINK_LIBRARIES Bareos::Lib GTest::gtest_main
