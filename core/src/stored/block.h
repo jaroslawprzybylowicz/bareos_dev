@@ -57,6 +57,7 @@ class Device; /* for forward reference */
 /* Tape label and version definitions */
 #define BareosId "Bareos 2.0 immortal\n"
 #define BareosTapeVersion 20
+#define BareosHwDrLabelMagic "BAREOS_HWDR_V1"
 
 /**
  * This is the Media structure for a block header

@@ -47,14 +47,121 @@ static void IndentStatusMsg(POOLMEM*& status, const char* msg, int indent);
  * - SPOUT Security Protocol OUT SCSI CDB. (0xB5)
  * - SPOUT Set Data Encryption Page (0x10), 20 bytes (keyLength = 0).
  */
-bool ClearScsiEncryptionKey(int fd, const char* device_name)
+bool ClearScsiEncryptionKeyEx(int fd,
+                              const char* device_name,
+                              uint8_t algorithm_index)
 {
-  auto page = BuildClearDataEncryptionPage();
+  const uint8_t alg = algorithm_index != 0 ? algorithm_index : 0x01;
+  auto page = BuildClearDataEncryptionPage(alg);
   auto cdb
       = BuildScsiSecurityCdb(SCSI_SPOUT_OPCODE, SPOUT_SET_DATA_ENCRYPTION_PAGE,
                              static_cast<uint32_t>(page.size()));
   return send_scsi_cmd_page(fd, device_name, &cdb, sizeof(cdb), page.data(),
                             static_cast<unsigned int>(page.size()));
+}
+
+bool ClearScsiEncryptionKey(int fd, const char* device_name)
+{
+  return ClearScsiEncryptionKeyEx(fd, device_name, 0x01);
+}
+
+bool QueryScsiEncryptionCapabilities(int fd,
+                                     const char* device_name,
+                                     ScsiAlgDiscovery& out)
+{
+  out = {};
+  std::array<uint8_t, 512> buf{};
+  auto cdb = BuildScsiSecurityCdb(SCSI_SPIN_OPCODE, kSpinDataEncrCapsPage,
+                                  static_cast<uint32_t>(buf.size()));
+  if (!RecvScsiCmdPage(fd, device_name, &cdb, sizeof(cdb), buf.data(),
+                       static_cast<unsigned int>(buf.size()))) {
+    return false;
+  }
+  out = DiscoverAes256GcmAlgorithm(buf);
+  return out.found;
+}
+
+bool QueryScsiEncryptionStatus(int fd,
+                               const char* device_name,
+                               ScsiEncryptionStatus& out)
+{
+  out = {};
+  std::array<uint8_t, 64> buf{};
+  auto cdb = BuildScsiSecurityCdb(SCSI_SPIN_OPCODE, SPIN_DATA_ENCR_STATUS_PAGE,
+                                  static_cast<uint32_t>(buf.size()));
+  if (!RecvScsiCmdPage(fd, device_name, &cdb, sizeof(cdb), buf.data(),
+                       static_cast<unsigned int>(buf.size()))) {
+    return false;
+  }
+  out = ParseDataEncryptionStatus(buf);
+  return out.valid;
+}
+
+bool QueryScsiNextBlockEncryptionStatus(int fd,
+                                        const char* device_name,
+                                        ScsiNextBlockEncStatus& out)
+{
+  out = {};
+  std::array<uint8_t, 64> buf{};
+  auto cdb
+      = BuildScsiSecurityCdb(SCSI_SPIN_OPCODE, SPIN_NEXT_BLOCK_ENCR_STATUS_PAGE,
+                             static_cast<uint32_t>(buf.size()));
+  if (!RecvScsiCmdPage(fd, device_name, &cdb, sizeof(cdb), buf.data(),
+                       static_cast<unsigned int>(buf.size()))) {
+    return false;
+  }
+  out = ParseNextBlockEncryptionStatus(buf);
+  return out.valid;
+}
+
+bool SetScsiEncryptionKeyEx(int fd,
+                            const char* device_name,
+                            std::span<const uint8_t, SPP_KEY_LENGTH> key,
+                            uint8_t algorithm_index,
+                            bool read_only,
+                            uint8_t* out_used_alg,
+                            bool* out_ckod_used,
+                            bool* out_lock_used)
+{
+  uint8_t alg = algorithm_index;
+  if (alg == 0) {
+    ScsiAlgDiscovery disc{};
+    if (QueryScsiEncryptionCapabilities(fd, device_name, disc) && disc.found) {
+      alg = disc.algorithm_index;
+    } else {
+      alg = 0x01;
+    }
+  }
+  if (out_used_alg) { *out_used_alg = alg; }
+
+  const uint8_t enc_mode
+      = read_only ? SPP_ENCR_MODE_DISABLE : SPP_ENCR_MODE_ENCRYPT;
+  const uint8_t dec_mode = SPP_DECR_MODE_MIXED;
+
+  // Fallback ladder:
+  // 1. CKOD=1, LOCK=1 (preferred on real LTO-9 hardware)
+  // 2. CKOD=1, LOCK=0 (drives rejecting LOCK with Scope=ALL)
+  // 3. CKOD=0, LOCK=0 (virtual tape libraries such as older mhvtl)
+  constexpr std::array<std::pair<bool, bool>, 3> kLadder
+      = {{{true, true}, {true, false}, {false, false}}};
+
+  for (const auto& [ckod, lock] : kLadder) {
+    auto page
+        = BuildSetDataEncryptionPage(key, alg, ckod, lock, enc_mode, dec_mode);
+    auto cdb = BuildScsiSecurityCdb(SCSI_SPOUT_OPCODE,
+                                    SPOUT_SET_DATA_ENCRYPTION_PAGE,
+                                    static_cast<uint32_t>(page.size()));
+    const bool ok
+        = send_scsi_cmd_page(fd, device_name, &cdb, sizeof(cdb), page.data(),
+                             static_cast<unsigned int>(page.size()));
+    OPENSSL_cleanse(page.data(), page.size());
+    if (ok) {
+      if (out_ckod_used) { *out_ckod_used = ckod; }
+      if (out_lock_used) { *out_lock_used = lock; }
+      return true;
+    }
+  }
+  return false;
 }
 
 /*
@@ -507,7 +614,38 @@ bool IsScsiEncryptionEnabled(int fd, const char* device_name)
 
 bool ClearScsiEncryptionKey(int, const char*) { return false; }
 
+bool ClearScsiEncryptionKeyEx(int, const char*, uint8_t) { return false; }
+
 bool SetScsiEncryptionKey(int, const char*, const char*) { return false; }
+
+bool SetScsiEncryptionKeyEx(int,
+                            const char*,
+                            std::span<const uint8_t, SPP_KEY_LENGTH>,
+                            uint8_t,
+                            bool,
+                            uint8_t*,
+                            bool*,
+                            bool*)
+{
+  return false;
+}
+
+bool QueryScsiEncryptionCapabilities(int, const char*, ScsiAlgDiscovery&)
+{
+  return false;
+}
+
+bool QueryScsiEncryptionStatus(int, const char*, ScsiEncryptionStatus&)
+{
+  return false;
+}
+
+bool QueryScsiNextBlockEncryptionStatus(int,
+                                        const char*,
+                                        ScsiNextBlockEncStatus&)
+{
+  return false;
+}
 
 int GetScsiDriveEncryptionStatus(int, const char*, POOLMEM*& status, int indent)
 {
@@ -528,7 +666,7 @@ int GetScsiVolumeEncryptionStatus(int,
 
 bool NeedScsiCryptoKey(int, const char*, bool) { return false; }
 
-bool GetScsiEncryptionEnabled(int, const char*) { return false; }
+bool IsScsiEncryptionEnabled(int, const char*) { return false; }
 #endif /* HAVE_LOWLEVEL_SCSI_INTERFACE */
 
 static void IndentStatusMsg(POOLMEM*& status, const char* msg, int indent)

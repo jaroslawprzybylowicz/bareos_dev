@@ -46,6 +46,9 @@ class DeviceResource : public BareosResource {
   char* changer_command;       /**< Changer command  -- external program */
   char* alert_command;         /**< Alert command -- external program */
   char* spool_directory;       /**< Spool file directory */
+  char* control_device{nullptr}; /**< Dedicated SCSI sg control device */
+  char* encryption_key_manager_command{nullptr}; /**< Key manager command */
+  char* volume_encryption{nullptr}; /**< No | Hardware | HardwareStrong */
   std::string device_type{DeviceType::B_UNKNOWN_DEV};
   uint32_t label_type{B_BAREOS_LABEL};
   IODirection access_mode{

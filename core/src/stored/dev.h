@@ -63,6 +63,10 @@
 #include "include/bareos.h"
 #include "stored/record.h"
 #include "stored/volume_catalog_info.h"
+
+namespace storagedaemon {
+class LtoHwEncState;
+}
 #include "stored/io_direction.h"
 #include "lib/btimers.h"
 
@@ -507,6 +511,7 @@ public:
   virtual bool IsCryptoGuardTripped() const { return false; }
   virtual void ClearCryptoGuardTripped() {}
   virtual bool VerifyHwEncryptionForReuse(DeviceControlRecord*) { return true; }
+  virtual LtoHwEncState* GetHwEncState() { return nullptr; }
   virtual void FormatRingBufferStatus(PoolMem&) const {}
   virtual bool raw_weof(int num) { return weof(num); }
   virtual ssize_t raw_d_write(int t_fd, const void* buffer, size_t count)

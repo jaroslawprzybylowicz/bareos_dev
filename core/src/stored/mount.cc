@@ -487,7 +487,10 @@ int DeviceControlRecord::CheckVolumeLabel(bool& ask, bool& autochanger)
         setVolCatInfo(false);
         goto check_next_volume;
       }
-      break; /* got a Volume */
+      /* Re-read the accepted volume label so post-verification hooks (HW
+       * encryption key activation, bSdEventLabelVerified, SetBlocksizes) run
+       * with dcr->VolumeName == dev->VolHdr.VolumeName. */
+      goto check_read_volume;
     }
     // At this point, we assume we have a blank tape mounted.
     case VOL_IO_ERROR:

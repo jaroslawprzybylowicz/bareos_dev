@@ -82,6 +82,8 @@
 #include "lib/btimers.h"
 #include "include/jcr.h"
 #include "lib/berrno.h"
+#include "lib/scsi_crypto.h"
+#include "stored/lto_hw_crypto.h"
 
 #ifndef O_NONBLOCK
 #  define O_NONBLOCK 0
@@ -942,6 +944,15 @@ bool Device::close(DeviceControlRecord* dcr)
       }
     } else if (!dcr || IsCryptoGuardTripped() || !HasUnreplayedRingData()) {
       DiscardRingBuffer();
+    }
+  }
+
+  if (LtoHwEncState* hw_enc = GetHwEncState()) {
+    if (hw_enc->IsActive()
+        || (device_resource
+            && (device_resource->encryption_key_manager_command
+                || device_resource->volume_encryption))) {
+      hw_enc->ClearKey(this);
     }
   }
 

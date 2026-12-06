@@ -354,6 +354,121 @@ typedef struct {
 
 inline constexpr std::size_t kSppPageSdeHeaderLength = 20;
 static_assert(sizeof(SPP_PAGE_SDE) == kSppPageSdeHeaderLength + SPP_KEY_LENGTH);
+inline constexpr uint16_t kSpinDataEncrCapsPage = 0x0010u;
+inline constexpr uint32_t kScsiAlgCodeAes256GcmStd = 0x00010014u;
+inline constexpr uint32_t kScsiAlgCodeAes256GcmIbm = 0x00800104u;
+
+struct ScsiEncryptionStatus {
+  bool valid{false};
+  uint8_t scope{0};
+  uint8_t encryption_mode{0};
+  uint8_t decryption_mode{0};
+  uint8_t algorithm_index{0};
+  uint32_t key_instance_counter{0};
+};
+
+struct ScsiNextBlockEncStatus {
+  bool valid{false};
+  uint8_t comp_status{0};
+  uint8_t enc_status{0};
+  uint8_t algorithm_index{0};
+  uint64_t logical_object_num{0};
+};
+
+struct ScsiAlgDiscovery {
+  bool found{false};
+  uint8_t algorithm_index{0};
+  uint16_t key_bytes{0};
+  uint32_t algorithm_code{0};
+};
+
+constexpr ScsiEncryptionStatus ParseDataEncryptionStatus(
+    std::span<const uint8_t> page) noexcept
+{
+  // T10 SSC-4 Table 113 / SPP_PAGE_DES:
+  // bytes 0..1: pageCode (0x0020), bytes 2..3: length,
+  // byte 4: nexusScope(7..5) / keyScope(2..0),
+  // byte 5: encryptionMode, byte 6: decryptionMode, byte 7: algorithmIndex,
+  // bytes 8..11: keyInstanceCounter (BE32).
+  if (page.size() < 12) { return {}; }
+  const uint16_t page_code
+      = static_cast<uint16_t>((static_cast<uint16_t>(page[0]) << 8) | page[1]);
+  if (page_code != SPIN_DATA_ENCR_STATUS_PAGE) { return {}; }
+  ScsiEncryptionStatus st{};
+  st.valid = true;
+  st.scope = static_cast<uint8_t>((page[4] >> 5) & 0x07u);
+  st.encryption_mode = page[5];
+  st.decryption_mode = page[6];
+  st.algorithm_index = page[7];
+  st.key_instance_counter
+      = (static_cast<uint32_t>(page[8]) << 24)
+        | (static_cast<uint32_t>(page[9]) << 16)
+        | (static_cast<uint32_t>(page[10]) << 8)
+        | static_cast<uint32_t>(page[11]);
+  return st;
+}
+
+constexpr ScsiNextBlockEncStatus ParseNextBlockEncryptionStatus(
+    std::span<const uint8_t> page) noexcept
+{
+  // T10 SSC-4 Table 115: bytes 4..11 Logical Object Number,
+  // byte 12 bits 7..4 Compression Status, bits 3..0 Encryption Status,
+  // byte 13 Algorithm Index.
+  if (page.size() < 16) { return {}; }
+  const uint16_t page_code
+      = static_cast<uint16_t>((static_cast<uint16_t>(page[0]) << 8) | page[1]);
+  if (page_code != SPIN_NEXT_BLOCK_ENCR_STATUS_PAGE) { return {}; }
+  ScsiNextBlockEncStatus st{};
+  st.valid = true;
+  uint64_t lon = 0;
+  for (std::size_t i = 0; i < 8; ++i) {
+    lon = (lon << 8) | static_cast<uint64_t>(page[4 + i]);
+  }
+  st.logical_object_num = lon;
+  st.comp_status = static_cast<uint8_t>((page[12] >> 4) & 0x0fu);
+  st.enc_status = static_cast<uint8_t>(page[12] & 0x0fu);
+  st.algorithm_index = page[13];
+  return st;
+}
+
+constexpr ScsiAlgDiscovery DiscoverAes256GcmAlgorithm(
+    std::span<const uint8_t> caps_page) noexcept
+{
+  // T10 SSC-4 Data Encryption Capabilities Page (0x0010):
+  // 20-byte header followed by 24-byte Data Encryption Algorithm Descriptors.
+  if (caps_page.size() < 20) { return {}; }
+  const uint16_t page_code
+      = static_cast<uint16_t>((static_cast<uint16_t>(caps_page[0]) << 8)
+                              | caps_page[1]);
+  if (page_code != kSpinDataEncrCapsPage) { return {}; }
+  const uint16_t page_len
+      = static_cast<uint16_t>((static_cast<uint16_t>(caps_page[2]) << 8)
+                              | caps_page[3]);
+  const std::size_t limit
+      = (static_cast<std::size_t>(page_len) + 4u) < caps_page.size()
+            ? (static_cast<std::size_t>(page_len) + 4u)
+            : caps_page.size();
+
+  ScsiAlgDiscovery fallback{};
+  for (std::size_t off = 20; off + 24 <= limit; off += 24) {
+    const uint8_t alg_idx = caps_page[off];
+    const uint16_t key_bytes
+        = static_cast<uint16_t>((static_cast<uint16_t>(caps_page[off + 12]) << 8)
+                                | caps_page[off + 13]);
+    const uint32_t alg_code
+        = (static_cast<uint32_t>(caps_page[off + 20]) << 24)
+          | (static_cast<uint32_t>(caps_page[off + 21]) << 16)
+          | (static_cast<uint32_t>(caps_page[off + 22]) << 8)
+          | static_cast<uint32_t>(caps_page[off + 23]);
+    if (key_bytes != SPP_KEY_LENGTH || alg_idx == 0) { continue; }
+    if (alg_code == kScsiAlgCodeAes256GcmStd
+        || alg_code == kScsiAlgCodeAes256GcmIbm) {
+      return {true, alg_idx, key_bytes, alg_code};
+    }
+    if (!fallback.found) { fallback = {true, alg_idx, key_bytes, alg_code}; }
+  }
+  return fallback;
+}
 
 constexpr SPP_SCSI_CDB BuildScsiSecurityCdb(uint8_t opcode,
                                             uint16_t page_code,
@@ -379,7 +494,9 @@ BuildDataEncryptionPageHeader(uint16_t payload_length,
                               uint8_t encryption_mode,
                               uint8_t decryption_mode,
                               uint8_t algorithm_index,
-                              uint16_t key_length) noexcept
+                              uint16_t key_length,
+                              bool ckod = false,
+                              bool lock = false) noexcept
 {
   std::array<uint8_t, kSppPageSdeHeaderLength> header{};
   header[0]
@@ -387,8 +504,10 @@ BuildDataEncryptionPageHeader(uint16_t payload_length,
   header[1] = static_cast<uint8_t>(SPOUT_SET_DATA_ENCRYPTION_PAGE & 0xff);
   header[2] = static_cast<uint8_t>((payload_length >> 8) & 0xff);
   header[3] = static_cast<uint8_t>(payload_length & 0xff);
-  header[4] = static_cast<uint8_t>((SPP_NEXUS_SC_ALL_I_T_NEXUS & 0x07) << 5);
-  header[5] = static_cast<uint8_t>((SPP_CEEM_NO_ENCR_CHECK & 0x03) << 6);
+  header[4] = static_cast<uint8_t>(((SPP_NEXUS_SC_ALL_I_T_NEXUS & 0x07) << 5)
+                                   | (lock ? 0x01u : 0x00u));
+  header[5] = static_cast<uint8_t>(((SPP_CEEM_NO_ENCR_CHECK & 0x03) << 6)
+                                   | (ckod ? 0x04u : 0x00u));
   header[6] = encryption_mode;
   header[7] = decryption_mode;
   header[8] = algorithm_index;
@@ -409,12 +528,17 @@ BuildClearDataEncryptionPage(uint8_t algorithm_index = 0x01) noexcept
 
 constexpr std::array<uint8_t, kSppPageSdeHeaderLength + SPP_KEY_LENGTH>
 BuildSetDataEncryptionPage(std::span<const uint8_t, SPP_KEY_LENGTH> raw_key,
-                           uint8_t algorithm_index = 0x01) noexcept
+                           uint8_t algorithm_index = 0x01,
+                           bool ckod = false,
+                           bool lock = false,
+                           uint8_t encryption_mode = SPP_ENCR_MODE_ENCRYPT,
+                           uint8_t decryption_mode
+                           = SPP_DECR_MODE_MIXED) noexcept
 {
   std::array<uint8_t, kSppPageSdeHeaderLength + SPP_KEY_LENGTH> page{};
   const auto header = BuildDataEncryptionPageHeader(
-      kSppPageSdeHeaderLength + SPP_KEY_LENGTH - 4, SPP_ENCR_MODE_ENCRYPT,
-      SPP_DECR_MODE_MIXED, algorithm_index, SPP_KEY_LENGTH);
+      kSppPageSdeHeaderLength + SPP_KEY_LENGTH - 4, encryption_mode,
+      decryption_mode, algorithm_index, SPP_KEY_LENGTH, ckod, lock);
   for (std::size_t i = 0; i < header.size(); ++i) { page[i] = header[i]; }
   for (std::size_t i = 0; i < SPP_KEY_LENGTH; ++i) {
     page[kSppPageSdeHeaderLength + i] = raw_key[i];
@@ -441,9 +565,29 @@ BuildSetDataEncryptionPage(std::string_view key,
 }
 
 bool ClearScsiEncryptionKey(int fd, const char* device);
+bool ClearScsiEncryptionKeyEx(int fd,
+                              const char* device,
+                              uint8_t algorithm_index);
 bool SetScsiEncryptionKey(int fd,
                           const char* device,
                           const char* encryption_key);
+bool SetScsiEncryptionKeyEx(int fd,
+                            const char* device,
+                            std::span<const uint8_t, SPP_KEY_LENGTH> key,
+                            uint8_t algorithm_index,
+                            bool read_only,
+                            uint8_t* out_used_alg = nullptr,
+                            bool* out_ckod_used = nullptr,
+                            bool* out_lock_used = nullptr);
+bool QueryScsiEncryptionCapabilities(int fd,
+                                     const char* device_name,
+                                     ScsiAlgDiscovery& out);
+bool QueryScsiEncryptionStatus(int fd,
+                               const char* device_name,
+                               ScsiEncryptionStatus& out);
+bool QueryScsiNextBlockEncryptionStatus(int fd,
+                                        const char* device_name,
+                                        ScsiNextBlockEncStatus& out);
 int GetScsiDriveEncryptionStatus(int fd,
                                  const char* device_name,
                                  POOLMEM*& status,

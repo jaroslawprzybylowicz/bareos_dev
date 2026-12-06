@@ -144,6 +144,7 @@ void generic_tape_device::OpenDevice(DeviceControlRecord* dcr, DeviceMode omode)
   }
 
   Dmsg1(100, "open dev: tape %d opened\n", fd);
+  if (IsOpen()) { m_hw_enc.MarkDirty(); }
 }
 
 /**
@@ -334,6 +335,7 @@ bool generic_tape_device::offline()
     return false;
   }
   Dmsg1(100, "Offlined device %s\n", prt_name);
+  m_hw_enc.MarkDirty();
 
   return true;
 }
@@ -1100,6 +1102,7 @@ bool generic_tape_device::rewind(DeviceControlRecord* dcr)
     break;
   }
 
+  m_hw_enc.MarkDirty();
   return true;
 }
 
@@ -1383,6 +1386,17 @@ ssize_t generic_tape_device::raw_d_write(int t_fd,
                                          const void* buffer,
                                          size_t count)
 {
+  if (device_resource
+      && (device_resource->encryption_key_manager_command
+          || device_resource->volume_encryption)) {
+    const std::span<const uint8_t> buf_span(
+        static_cast<const uint8_t*>(buffer), count);
+    if (!m_hw_enc.VerifyBeforeWrite(this, buf_span,
+                                    TapeRingBuf::t_in_ring_worker_write)) {
+      errno = EINVAL;
+      return -1;
+    }
+  }
   return ::write(t_fd, buffer, count);
 }
 

@@ -66,6 +66,7 @@
 #include "lib/passphrase.h"
 #include "lib/scsi_crypto.h"
 
+#include <openssl/crypto.h>
 #include <set>
 
 using namespace storagedaemon;
@@ -356,6 +357,8 @@ static bRC do_set_scsi_encryption_key(void* value)
 
   std::string plain_key;
   if (auto error = DecodeScsiVolumeKey(StoredVolEncrKey, kek, plain_key)) {
+    OPENSSL_cleanse(StoredVolEncrKey, sizeof(StoredVolEncrKey));
+    OPENSSL_cleanse(plain_key.data(), plain_key.size());
     if (kek) {
       Dmsg1(tracelevel,
             "scsicrypto-sd: Failed to unwrap encryption key using %s\n",
@@ -368,12 +371,17 @@ static bRC do_set_scsi_encryption_key(void* value)
     return bRC_Error;
   }
   bstrncpy(VolEncrKey, plain_key.c_str(), sizeof(VolEncrKey));
+  OPENSSL_cleanse(plain_key.data(), plain_key.size());
+  OPENSSL_cleanse(StoredVolEncrKey, sizeof(StoredVolEncrKey));
 
   Dmsg0(debuglevel, "scsicrypto-sd: Loading new crypto key\n");
   Dmsg1(tracelevel, "scsicrypto-sd: Loading new crypto key %s\n", VolEncrKey);
 
   lock_mutex(crypto_operation_mutex);
-  if (SetScsiEncryptionKey(dev->fd, dev->archive_device_string, VolEncrKey)) {
+  const bool ok
+      = SetScsiEncryptionKey(dev->fd, dev->archive_device_string, VolEncrKey);
+  OPENSSL_cleanse(VolEncrKey, sizeof(VolEncrKey));
+  if (ok) {
     dev->SetCryptoEnabled();
     dev->SetCryptoStatusSynced();
     active_crypto_devices.insert(device_resource);

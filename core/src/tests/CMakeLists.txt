@@ -306,6 +306,13 @@ if(NOT client-only)
     LINK_LIBRARIES Bareos::Dir Bareos::Lib Bareos::Findlib Bareos::SQL
                    GTest::gtest_main
   )
+  if(HAVE_LOWLEVEL_SCSI_INTERFACE)
+    bareos_add_test(
+      lto_hw_crypto_test
+      LINK_LIBRARIES Bareos::LibSD Bareos::Lib OpenSSL::Crypto
+                     GTest::gtest_main
+    )
+  endif()
   bareos_add_test(sd_backend LINK_LIBRARIES ${LINK_LIBRARIES})
   if(${CMAKE_SYSTEM_NAME} MATCHES "SunOS") # disable on solaris
     set(disable "DISABLE")
@@ -551,9 +558,15 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
 endif()
 bareos_add_test(
   scsi_crypto_page_test
-  ADDITIONAL_SOURCES ../lib/scsi_crypto.cc
   LINK_LIBRARIES GTest::gtest_main Bareos::Lib OpenSSL::Crypto
 )
+if(Python3_EXECUTABLE)
+  add_test(
+    NAME bareos_key_manager_test
+    COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/bareos_key_manager_test.py
+  )
+endif()
 
 if(ENABLE_BARRI)
   if(HAVE_WIN32)

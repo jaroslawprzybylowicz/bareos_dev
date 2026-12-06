@@ -66,6 +66,7 @@ target_sources(
           ebcdic.cc
           label.cc
           lock.cc
+          lto_hw_crypto.cc
           mount.cc
           read_record.cc
           record.cc
@@ -82,7 +83,7 @@ target_sources(
           wait.cc
 )
 
-target_link_libraries(bareossd PRIVATE Bareos::Lib fmt::fmt)
+target_link_libraries(bareossd PRIVATE Bareos::Lib fmt::fmt OpenSSL::Crypto)
 set_target_properties(
   bareossd PROPERTIES VERSION "${BAREOS_NUMERIC_VERSION}"
                       SOVERSION "${BAREOS_VERSION_MAJOR}"

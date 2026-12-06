@@ -208,6 +208,9 @@ static const ResourceItem dev_items[] = {
   { "DriveTapeAlertEnabled", CFG_TYPE_BOOL, ITEM(res_dev, drive_tapealert_enabled), {}},
   { "DriveCryptoEnabled", CFG_TYPE_BOOL, ITEM(res_dev, drive_crypto_enabled), {}},
   { "QueryCryptoStatus", CFG_TYPE_BOOL, ITEM(res_dev, query_crypto_status), {}},
+  { "ControlDevice", CFG_TYPE_STRNAME, ITEM(res_dev, control_device), {config::Description{"Optional dedicated SCSI generic (/dev/sgX) device for SPIN/SPOUT commands."}}},
+  { "EncryptionKeyManagerCommand", CFG_TYPE_STR, ITEM(res_dev, encryption_key_manager_command), {config::Description{"External key manager command for self-contained Block 0 + YubiKey/GPG DR."}}},
+  { "VolumeEncryption", CFG_TYPE_STRNAME, ITEM(res_dev, volume_encryption), {config::Description{"Default device hardware encryption policy: No, Hardware, or HardwareStrong."}}},
   { "AutoDeflate", CFG_TYPE_IODIRECTION, ITEM(res_dev, autodeflate), {config::IntroducedIn{13, 4, 0}}},
   { "AutoDeflateAlgorithm", CFG_TYPE_CMPRSALGO, ITEM(res_dev, autodeflate_algorithm), {config::IntroducedIn{13, 4, 0}}},
   { "AutoDeflateLevel", CFG_TYPE_PINT16, ITEM(res_dev, autodeflate_level), {config::IntroducedIn{13, 4, 0}, config::DefaultValue{"6"}}},
@@ -955,6 +958,11 @@ static void FreeResource(BareosResource* res, int type)
       if (p->mount_point) { free(p->mount_point); }
       if (p->mount_command) { free(p->mount_command); }
       if (p->unmount_command) { free(p->unmount_command); }
+      if (p->control_device) { free(p->control_device); }
+      if (p->encryption_key_manager_command) {
+        free(p->encryption_key_manager_command);
+      }
+      if (p->volume_encryption) { free(p->volume_encryption); }
       delete p;
       break;
     }

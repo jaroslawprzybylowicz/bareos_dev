@@ -23,6 +23,7 @@
 
 #include "lib/parse_conf.h"
 #include "stored/device_resource.h"
+#include "stored/lto_hw_crypto.h"
 #include "stored/stored_globals.h"
 #include <fmt/format.h>
 
@@ -38,6 +39,9 @@ DeviceResource::DeviceResource(const DeviceResource& other)
     , changer_command(nullptr)
     , alert_command(nullptr)
     , spool_directory(nullptr)
+    , control_device(nullptr)
+    , encryption_key_manager_command(nullptr)
+    , volume_encryption(nullptr)
     , mount_point(nullptr)
     , mount_command(nullptr)
     , unmount_command(nullptr)
@@ -57,6 +61,14 @@ DeviceResource::DeviceResource(const DeviceResource& other)
   if (other.alert_command) { alert_command = strdup(other.alert_command); }
   if (other.spool_directory) {
     spool_directory = strdup(other.spool_directory);
+  }
+  if (other.control_device) { control_device = strdup(other.control_device); }
+  if (other.encryption_key_manager_command) {
+    encryption_key_manager_command
+        = strdup(other.encryption_key_manager_command);
+  }
+  if (other.volume_encryption) {
+    volume_encryption = strdup(other.volume_encryption);
   }
   device_type = other.device_type;
   label_type = other.label_type;
@@ -117,6 +129,9 @@ DeviceResource& DeviceResource::operator=(const DeviceResource& rhs)
   changer_command = rhs.changer_command;
   alert_command = rhs.alert_command;
   spool_directory = rhs.spool_directory;
+  control_device = rhs.control_device;
+  encryption_key_manager_command = rhs.encryption_key_manager_command;
+  volume_encryption = rhs.volume_encryption;
   device_type = rhs.device_type;
   label_type = rhs.label_type;
   access_mode = rhs.access_mode;
@@ -267,6 +282,31 @@ bool DeviceResource::Validate()
             "also has to be set.\n"),
          resource_name_);
 
+    return false;
+  }
+
+  const auto enc_mode = TryParseVolumeEncMode(volume_encryption);
+  if (!enc_mode) {
+    Jmsg(nullptr, M_ERROR, 0,
+         T_("Device %s: Invalid 'Volume Encryption' value '%s' (expected No, "
+            "Hardware, or HardwareStrong).\n"),
+         resource_name_, volume_encryption);
+    return false;
+  }
+  if (IsHardwareEncMode(*enc_mode) && !encryption_key_manager_command) {
+    Jmsg(nullptr, M_ERROR, 0,
+         T_("Device %s: 'Volume Encryption = %s' requires 'Encryption Key "
+            "Manager Command'.\n"),
+         resource_name_, volume_encryption);
+    return false;
+  }
+  if (drive_crypto_enabled
+      && (encryption_key_manager_command || IsHardwareEncMode(*enc_mode))) {
+    Jmsg(nullptr, M_ERROR, 0,
+         T_("Device %s: 'Drive Crypto Enabled' (scsicrypto-sd) cannot be "
+            "combined with 'Volume Encryption' or 'Encryption Key Manager "
+            "Command'.\n"),
+         resource_name_);
     return false;
   }
 
