@@ -289,6 +289,22 @@ int main(int argc, char* argv[])
           working_directory);
   }
 
+  // Validate catalog DB connectivity before mounting the tape / loading any
+  // hardware decryption key into the drive.
+  std::string db_driver = "postgresql";
+  db = db_init_database(nullptr, db_driver.c_str(), db_name.c_str(),
+                        db_user.c_str(), db_password.c_str(), db_host.c_str(),
+                        db_port, nullptr, false, false, false, false);
+  if (db == nullptr) {
+    Emsg0(M_ERROR_TERM, 0, T_("Could not init Bareos database\n"));
+  }
+  if (auto err = db->OpenDatabase()) { Emsg0(M_ERROR_TERM, 0, "%s", err); }
+  Dmsg0(200, "Database opened\n");
+  if (g_verbose) {
+    Pmsg2(000, "Using Database: %s, User: %s\n", db_name.c_str(),
+          db_user.c_str());
+  }
+
   DeviceControlRecord* dcr = new DeviceControlRecord;
   bjcr = SetupJcr("bscan", device_name.data(), bsr, director, dcr, volumes,
                   true);
@@ -309,20 +325,6 @@ int main(int argc, char* argv[])
     currentVolumeSize = sb.st_size;
     Pmsg1(000, T_("First Volume Size = %s\n"),
           edit_uint64(currentVolumeSize, ed1));
-  }
-
-  std::string db_driver = "postgresql";
-  db = db_init_database(nullptr, db_driver.c_str(), db_name.c_str(),
-                        db_user.c_str(), db_password.c_str(), db_host.c_str(),
-                        db_port, nullptr, false, false, false, false);
-  if (db == nullptr) {
-    Emsg0(M_ERROR_TERM, 0, T_("Could not init Bareos database\n"));
-  }
-  if (auto err = db->OpenDatabase()) { Emsg0(M_ERROR_TERM, 0, "%s", err); }
-  Dmsg0(200, "Database opened\n");
-  if (g_verbose) {
-    Pmsg2(000, "Using Database: %s, User: %s\n", db_name.c_str(),
-          db_user.c_str());
   }
 
   do_scan();
@@ -768,6 +770,7 @@ static bool RecordCb(DeviceControlRecord* dcr, DeviceRecord* rec)
     case STREAM_UNIX_ATTRIBUTES_EX:
       if (!UnpackAttributesRecord(my_bjcr, rec->Stream, rec->data,
                                   rec->data_len, attr)) {
+        if (dcr && dcr->dev) { dcr->dev->ClearHwEncryptionKey(); }
         Emsg0(M_ERROR_TERM, 0, T_("Cannot continue.\n"));
       }
 
@@ -796,6 +799,7 @@ static bool RecordCb(DeviceControlRecord* dcr, DeviceRecord* rec)
     case STREAM_RESTORE_OBJECT:
       if (!UnpackRestoreObject(my_bjcr, rec->Stream, rec->data, rec->data_len,
                                &rop)) {
+        if (dcr && dcr->dev) { dcr->dev->ClearHwEncryptionKey(); }
         Emsg0(M_ERROR_TERM, 0, T_("Cannot continue.\n"));
       }
       rop.FileIndex = mjcr->FileId;

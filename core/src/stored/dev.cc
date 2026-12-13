@@ -947,15 +947,17 @@ bool Device::close(DeviceControlRecord* dcr)
   }
 
   if (HasRingBuffer()) {
-    if (dcr && CanWrite()) {
+    if (dcr && CanWrite() && !IsCryptoGuardTripped()) {
       if (!DrainRingBuffer(dcr)) {
         DiscardRingBuffer();
         retval = false;
       }
-    } else if (!dcr || !HasUnreplayedRingData()) {
+    } else if (!dcr || IsCryptoGuardTripped() || !HasUnreplayedRingData()) {
       DiscardRingBuffer();
     }
   }
+
+  ClearHwEncryptionKey();
 
   if (!norewindonclose) { OfflineOrRewind(); }
 

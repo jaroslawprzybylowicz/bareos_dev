@@ -63,6 +63,10 @@
 #include "include/bareos.h"
 #include "stored/record.h"
 #include "stored/volume_catalog_info.h"
+
+namespace storagedaemon {
+class LtoHwEncState;
+}
 #include "stored/io_direction.h"
 #include "lib/btimers.h"
 
@@ -486,7 +490,7 @@ public:
   virtual SeekMode GetSeekMode() const = 0;
   virtual bool CanReadConcurrently() const { return false; }
 
-  // Lossless tape ring buffer hooks (overridden by tape dev)
+  // Lossless tape ring buffer & hardware crypto hooks (overridden by tape dev)
   bool UsesAnsiIbmLabels(const DeviceControlRecord* dcr = nullptr) const noexcept;
   virtual bool HasRingBuffer() const { return false; }
   virtual bool CanEnqueueRingPayload(uint32_t /* payload_len */) const
@@ -526,6 +530,11 @@ public:
   {
     m_ring_unrecoverable_error.store(v, std::memory_order_release);
   }
+  virtual bool IsCryptoGuardTripped() const { return false; }
+  virtual void ClearCryptoGuardTripped() {}
+  virtual bool VerifyHwEncryptionForReuse(DeviceControlRecord*) { return true; }
+  virtual void ClearHwEncryptionKey() {}
+  virtual LtoHwEncState* GetHwEncState() { return nullptr; }
   virtual void FormatRingBufferStatus(PoolMem&) const {}
   virtual bool raw_weof(int num) { return weof(num); }
   virtual ssize_t raw_d_write(int t_fd, const void* buffer, size_t count)

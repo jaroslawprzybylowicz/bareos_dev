@@ -36,6 +36,7 @@
 #include "stored/device_control_record.h"
 #include "stored/stored_jcr_impl.h"
 #include "stored/label.h"
+#include "stored/lto_hw_crypto.h"
 #include "lib/edit.h"
 #include "include/jcr.h"
 #include "lib/version.h"
@@ -83,6 +84,7 @@ int ReadDevVolumeLabel(DeviceControlRecord* dcr)
   /* We always write the label in an 64512 byte / 63k block.
    * so we never have problems reading the volume label. */
   dcr->dev->SetLabelBlocksize(dcr);
+  bool unser_failed = false;
 
   Dmsg5(100,
         "Enter ReadVolumeLabel res=%d device=%s vol=%s dev_Vol=%s "
@@ -108,6 +110,9 @@ int ReadDevVolumeLabel(DeviceControlRecord* dcr)
     Dmsg1(130, "return VOL_NO_MEDIA: %s", jcr->errmsg);
     return VOL_NO_MEDIA;
   }
+  if (LtoHwEncState* hw_enc = dcr->dev->GetHwEncState()) {
+    if (!hw_enc->PrepareForLabelRead(dcr)) { return VOL_LABEL_ERROR; }
+  }
   bstrncpy(dcr->dev->VolHdr.Id, "**error**", sizeof(dcr->dev->VolHdr.Id));
 
   /* The stored plugin handling the bSdEventLabelRead event can abort
@@ -120,7 +125,7 @@ int ReadDevVolumeLabel(DeviceControlRecord* dcr)
   // Read ANSI/IBM label if so requested
   want_ansi_label = dcr->VolCatInfo.LabelType != B_BAREOS_LABEL
                     || dcr->device_resource->label_type != B_BAREOS_LABEL;
-  if (want_ansi_label || dcr->dev->HasCap(CAP_CHECKLABELS)) {
+  if (dcr->dev->UsesAnsiIbmLabels(dcr)) {
     status = ReadAnsiIbmLabel(dcr);
     // If we want a label and didn't find it, return error
     if (want_ansi_label && status != VOL_OK) { goto bail_out; }
@@ -159,6 +164,7 @@ int ReadDevVolumeLabel(DeviceControlRecord* dcr)
     Mmsg(jcr->errmsg, T_("Could not UnSerialize Volume label: ERR=%s\n"),
          dcr->dev->print_errmsg());
     Dmsg1(130, "%s", jcr->errmsg);
+    unser_failed = true;
   } else if (!bstrcmp(dcr->dev->VolHdr.Id, BareosId)) {
     Mmsg(jcr->errmsg, T_("Volume Header Id bad: %s\n"), dcr->dev->VolHdr.Id);
     Dmsg1(130, "%s", jcr->errmsg);
@@ -176,7 +182,7 @@ int ReadDevVolumeLabel(DeviceControlRecord* dcr)
       goto ok_out;
     }
     Dmsg0(100, "No volume label - bailing out\n");
-    status = VOL_NO_LABEL;
+    status = unser_failed ? VOL_LABEL_ERROR : VOL_NO_LABEL;
     goto bail_out;
   }
 
@@ -255,6 +261,17 @@ int ReadDevVolumeLabel(DeviceControlRecord* dcr)
   }
 
 ok_out:
+  /* Self-contained Block 0 + YubiKey/GPG hardware encryption activation on
+   * VOL_LABEL reads (works with zero catalog DB / zero .cryptoc in DR). */
+  if (LtoHwEncState* hw_enc = dcr->dev->GetHwEncState()) {
+    if (!hw_enc->OnVolumeLabelRead(dcr)) {
+      VolumeUnused(dcr);
+      dcr->dev->ClearLabeled();
+      status = VOL_LABEL_ERROR;
+      goto bail_out;
+    }
+  }
+
   /* The stored plugin handling the bSdEventLabelVerified event can override
    * the return value e.g. although we think the volume label is ok the plugin
    * has reasons to override that. So when the plugin returns something else
@@ -263,6 +280,9 @@ ok_out:
    * best error it should be sufficient. */
   if (GeneratePluginEvent(jcr, bSdEventLabelVerified, dcr) != bRC_OK) {
     Dmsg0(200, "Error from bSdEventLabelVerified plugin event.\n");
+    dcr->dev->ClearHwEncryptionKey();
+    VolumeUnused(dcr);
+    dcr->dev->ClearLabeled();
     status = VOL_NAME_ERROR;
     goto bail_out;
   }
@@ -387,6 +407,15 @@ bool WriteNewVolumeLabelToDev(DeviceControlRecord* dcr,
   /* Create PRE_LABEL */
   CreateVolumeLabel(dev, VolName, PoolName);
 
+  if (LtoHwEncState* hw_enc = dev->GetHwEncState()) {
+    if (!hw_enc->PrepareForVolumeLabelWrite(dcr, VolName, PoolName,
+                                            /*is_rewrite=*/false,
+                                            /*recycle=*/false)) {
+      goto bail_out;
+    }
+  }
+  dev->VolCatInfo.LabelType = dcr->VolCatInfo.LabelType;
+
   /* If we have already detected an ANSI label, re-read it
    *   to skip past it. Otherwise, we write a new one if
    *   so requested. */
@@ -422,13 +451,19 @@ bool WriteNewVolumeLabelToDev(DeviceControlRecord* dcr,
     goto bail_out;
   }
   dev = dcr->dev;
+  if (LtoHwEncState* hw_enc = dev->GetHwEncState()) {
+    hw_enc->FlushOsTapeBuffer(dev);
+  }
 
   Dmsg0(130, " Wrote block to device\n");
 
-  if (dev->weof(1)) {
-    dev->SetLabeled();
-    WriteAnsiIbmLabels(dcr, ANSI_EOF_LABEL, dev->VolHdr.VolumeName);
+  if (!dev->weof(1)) {
+    Dmsg2(130, "Bad WEOF after label write on %s: ERR=%s\n", dev->print_name(),
+          dev->print_errmsg());
+    goto bail_out;
   }
+  dev->SetLabeled();
+  WriteAnsiIbmLabels(dcr, ANSI_EOF_LABEL, dev->VolHdr.VolumeName);
 
   /* make sure the label block is actually written to the device
    * otherwise a subsequent read of the label block might fail
@@ -455,6 +490,7 @@ bool WriteNewVolumeLabelToDev(DeviceControlRecord* dcr,
 
 bail_out:
   VolumeUnused(dcr);
+  dev->ClearLabeled();
   dev->ClearVolhdr();
   dev->ClearAppend(); /* remove append since this is PRE_LABEL */
   return false;
@@ -502,6 +538,15 @@ static void CreateVolumeLabelRecord(DeviceControlRecord* dcr,
   SerString(dev->VolHdr.LabelProg);
   SerString(dev->VolHdr.ProgVersion);
   SerString(dev->VolHdr.ProgDate);
+
+  if (dev->VolHdr.VolEncryptedMode != 0
+      || dev->VolHdr.EncCipherKey[0] != '\0') {
+    static constexpr char kHwDrMagic[] = BareosHwDrLabelMagic;
+    SerString(kHwDrMagic);
+    ser_uint8(dev->VolHdr.VolEncryptedMode);
+    SerString(dev->VolHdr.EncCipherKey);
+    SerString(dev->VolHdr.MasterKeyId);
+  }
 
   SerEnd(rec->data, SER_LENGTH_Volume_Label);
   bstrncpy(dcr->VolumeName, dev->VolHdr.VolumeName, sizeof(dcr->VolumeName));
@@ -673,6 +718,21 @@ bool WriteSessionLabel(DeviceControlRecord* dcr, int label)
  * Returns: false on error
  *          true  on success
  */
+static uint32_t PrepareZeroPaddedUnserRecord(DeviceRecord* rec,
+                                             uint32_t min_ser_len)
+{
+  constexpr uint32_t kMaxLabelRecordBytes = 1024u * 1024u;
+  constexpr uint32_t kUnserZeroPad = 256u;
+  if (!rec || rec->data_len == 0 || rec->data_len > kMaxLabelRecordBytes) {
+    return 0;
+  }
+  const uint32_t buf_len
+      = std::max<uint32_t>(min_ser_len, rec->data_len + kUnserZeroPad);
+  rec->data = CheckPoolMemorySize(rec->data, buf_len);
+  memset(rec->data + rec->data_len, 0, buf_len - rec->data_len);
+  return buf_len;
+}
+
 bool UnserVolumeLabel(Device* dev, DeviceRecord* rec)
 {
   ser_declare;
@@ -691,8 +751,14 @@ bool UnserVolumeLabel(Device* dev, DeviceRecord* rec)
 
 
   /* UnSerialize the record into the Volume Header */
-  rec->data = CheckPoolMemorySize(rec->data, SER_LENGTH_Volume_Label);
-  SerBegin(rec->data, SER_LENGTH_Volume_Label);
+  const uint32_t buf_len
+      = PrepareZeroPaddedUnserRecord(rec, SER_LENGTH_Volume_Label);
+  if (buf_len == 0) {
+    Mmsg1(dev->errmsg, T_("Invalid Volume Label length on %s.\n"),
+          dev->print_name());
+    return false;
+  }
+  SerBegin(rec->data, buf_len);
   UnserString(dev->VolHdr.Id);
   unser_uint32(dev->VolHdr.VerNum);
 
@@ -717,7 +783,96 @@ bool UnserVolumeLabel(Device* dev, DeviceRecord* rec)
   UnserString(dev->VolHdr.ProgVersion);
   UnserString(dev->VolHdr.ProgDate);
 
-  SerEnd(rec->data, SER_LENGTH_Volume_Label);
+  dev->VolHdr.VolEncryptedMode = 0;
+  dev->VolHdr.EncCipherKey[0] = '\0';
+  dev->VolHdr.MasterKeyId[0] = '\0';
+  const uint32_t base_len = SerLength(rec->data);
+  if (base_len > static_cast<uint32_t>(rec->data_len)) {
+    Mmsg1(dev->errmsg, T_("Truncated Volume Label on %s.\n"),
+          dev->print_name());
+    return false;
+  }
+  if (dev->VolHdr.VerNum >= 20 && rec->data_len > 0
+      && base_len < static_cast<uint32_t>(rec->data_len)) {
+    const char* cur = rec->data + base_len;
+    const char* end = rec->data + rec->data_len;
+    const void* magic_nul = memchr(cur, '\0', static_cast<size_t>(end - cur));
+    if (!magic_nul) {
+      Mmsg1(dev->errmsg,
+            T_("Corrupt or truncated Volume Label trailer on %s.\n"),
+            dev->print_name());
+      return false;
+    }
+    const std::string_view magic(
+        cur, static_cast<size_t>(static_cast<const char*>(magic_nul) - cur));
+    cur = static_cast<const char*>(magic_nul) + 1;
+    if (magic == BareosHwDrLabelMagic) {
+      if (cur >= end) {
+        Mmsg1(dev->errmsg, T_("Truncated BAREOS_HWDR_V1 mode byte on %s.\n"),
+              dev->print_name());
+        return false;
+      }
+      const uint8_t mode_byte = static_cast<uint8_t>(*cur++);
+      if (mode_byte < VolumeEncModeToLabelByte(VolumeEncMode::kHardware)
+          || mode_byte
+                 > VolumeEncModeToLabelByte(VolumeEncMode::kHardwareStrong)) {
+        Mmsg2(dev->errmsg,
+              T_("Unsupported Volume Label encryption mode %u on %s.\n"),
+              mode_byte, dev->print_name());
+        return false;
+      }
+      const void* enc_nul = memchr(cur, '\0', static_cast<size_t>(end - cur));
+      if (!enc_nul) {
+        Mmsg1(dev->errmsg, T_("Truncated BAREOS_HWDR_V1 EncCipherKey on %s.\n"),
+              dev->print_name());
+        return false;
+      }
+      const size_t enc_len
+          = static_cast<size_t>(static_cast<const char*>(enc_nul) - cur);
+      if (enc_len == 0 || enc_len >= sizeof(dev->VolHdr.EncCipherKey)) {
+        Mmsg1(dev->errmsg,
+              T_("Invalid BAREOS_HWDR_V1 EncCipherKey length on %s.\n"),
+              dev->print_name());
+        return false;
+      }
+      memcpy(dev->VolHdr.EncCipherKey, cur, enc_len + 1);
+      cur = static_cast<const char*>(enc_nul) + 1;
+
+      const void* id_nul = memchr(cur, '\0', static_cast<size_t>(end - cur));
+      if (!id_nul) {
+        Mmsg1(dev->errmsg, T_("Truncated BAREOS_HWDR_V1 MasterKeyId on %s.\n"),
+              dev->print_name());
+        return false;
+      }
+      const size_t id_len
+          = static_cast<size_t>(static_cast<const char*>(id_nul) - cur);
+      if (id_len >= sizeof(dev->VolHdr.MasterKeyId)) {
+        Mmsg1(dev->errmsg, T_("Oversized BAREOS_HWDR_V1 MasterKeyId on %s.\n"),
+              dev->print_name());
+        return false;
+      }
+      memcpy(dev->VolHdr.MasterKeyId, cur, id_len + 1);
+      dev->VolHdr.VolEncryptedMode = mode_byte;
+    } else if (!magic.empty()) {
+      Mmsg2(dev->errmsg,
+            T_("Unsupported or corrupt Volume Label trailer \"%.*s\" on %s.\n"),
+            static_cast<int>(magic.size()), magic.data(), dev->print_name());
+      return false;
+    } else {
+      // Allow trailing NUL padding, but reject non-zero bytes after a leading
+      // NUL (e.g., corrupted first byte of BAREOS_HWDR_V1 magic).
+      for (const char* p = cur; p < end; ++p) {
+        if (*p != '\0') {
+          Mmsg1(dev->errmsg,
+                T_("Corrupt Volume Label trailer bytes on %s.\n"),
+                dev->print_name());
+          return false;
+        }
+      }
+    }
+  }
+
+  SerEnd(rec->data, buf_len);
   Dmsg0(190, "unser_vol_label\n");
   if (debug_level >= 190) { DumpVolumeLabel(dev); }
   return true;
@@ -727,8 +882,10 @@ bool UnserSessionLabel(Session_Label* label, DeviceRecord* rec)
 {
   ser_declare;
 
-  rec->data = CheckPoolMemorySize(rec->data, SER_LENGTH_Session_Label);
-  UnserBegin(rec->data, SER_LENGTH_Session_Label);
+  const uint32_t buf_len
+      = PrepareZeroPaddedUnserRecord(rec, SER_LENGTH_Session_Label);
+  if (buf_len == 0) { return false; }
+  UnserBegin(rec->data, buf_len);
   UnserString(label->Id);
   unser_uint32(label->VerNum);
   unser_uint32(label->JobId);
@@ -766,6 +923,9 @@ bool UnserSessionLabel(Session_Label* label, DeviceRecord* rec)
     } else {
       label->JobStatus = JS_Terminated; /* kludge */
     }
+  }
+  if (UnserLength(rec->data) > static_cast<uint32_t>(rec->data_len)) {
+    return false;
   }
   return true;
 }
@@ -1039,6 +1199,17 @@ bool DeviceControlRecord::RewriteVolumeLabel(bool recycle)
     return false;
   }
 
+  KeyManagerResult km_res;
+  bool activate_hw_after_label = false;
+  VolumeEncMode target_hw_mode = VolumeEncMode::kNo;
+  if (LtoHwEncState* hw_enc = dev->GetHwEncState()) {
+    if (!hw_enc->PrepareForVolumeLabelWrite(
+            dcr, dcr->VolumeName, dcr->pool_name, /*is_rewrite=*/true, recycle,
+            &km_res, &target_hw_mode, &activate_hw_after_label)) {
+      return false;
+    }
+  }
+
   dev->VolHdr.LabelType = VOL_LABEL; /* set Volume label */
   dev->SetAppend();
   if (!WriteVolumeLabelToBlock(dcr)) {
@@ -1077,6 +1248,8 @@ bool DeviceControlRecord::RewriteVolumeLabel(bool recycle)
       }
     }
 
+    dev->VolCatInfo.LabelType = dcr->VolCatInfo.LabelType;
+
     /* If we have already detected an ANSI label, re-read it
      *   to skip past it. Otherwise, we write a new one if
      *   so requested. */
@@ -1097,6 +1270,9 @@ bool DeviceControlRecord::RewriteVolumeLabel(bool recycle)
             dev->print_name(), dev->print_errmsg());
       Dmsg0(200, "===ERROR write block to dev\n");
       return false;
+    }
+    if (LtoHwEncState* hw_enc = dev->GetHwEncState()) {
+      hw_enc->FlushOsTapeBuffer(dev);
     }
   }
   dev->SetLabeled();
@@ -1142,10 +1318,21 @@ bool DeviceControlRecord::RewriteVolumeLabel(bool recycle)
    * DEFAULT_BLOCK_SIZE to write the label */
   dev->SetBlocksizes(dcr);
 
+  if (activate_hw_after_label) {
+    if (LtoHwEncState* hw_enc = dev->GetHwEncState()) {
+      if (!hw_enc->ActivateAfterLabelWrite(dcr, km_res, target_hw_mode)) {
+        return false;
+      }
+    }
+  }
+
   /* Let any stored plugin know the label was rewritten and as such is verified
    * . */
   if (GeneratePluginEvent(jcr, bSdEventLabelVerified, dcr) != bRC_OK) {
     Dmsg0(200, "Error from bSdEventLabelVerified plugin event.\n");
+    dev->ClearHwEncryptionKey();
+    VolumeUnused(dcr);
+    dev->ClearLabeled();
     return false;
   }
 

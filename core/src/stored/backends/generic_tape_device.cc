@@ -144,6 +144,7 @@ void generic_tape_device::OpenDevice(DeviceControlRecord* dcr, DeviceMode omode)
   }
 
   Dmsg1(100, "open dev: tape %d opened\n", fd);
+  if (IsOpen()) { m_hw_enc.MarkDirty(); }
 }
 
 /**
@@ -313,7 +314,7 @@ bool generic_tape_device::offline()
   mtop mt_com{};
 
   if (m_ring_buf && m_ring_buf->IsRunning()) {
-    if (CanWrite()) {
+    if (CanWrite() && !IsCryptoGuardTripped()) {
       if (!DrainRingBuffer(nullptr)) { DiscardRingBuffer(); }
     } else {
       DiscardRingBuffer();
@@ -342,6 +343,7 @@ bool generic_tape_device::offline()
     return false;
   }
   Dmsg1(100, "Offlined device %s\n", prt_name);
+  m_hw_enc.MarkDirty();
 
   return true;
 }
@@ -1108,6 +1110,7 @@ bool generic_tape_device::rewind(DeviceControlRecord* dcr)
     break;
   }
 
+  m_hw_enc.MarkDirty();
   return true;
 }
 
@@ -1391,6 +1394,15 @@ ssize_t generic_tape_device::raw_d_write(int t_fd,
                                          const void* buffer,
                                          size_t count)
 {
+  if (device_resource && device_resource->IsHwCryptoConfigured()) {
+    const std::span<const uint8_t> buf_span(
+        static_cast<const uint8_t*>(buffer), count);
+    if (!m_hw_enc.VerifyBeforeWrite(this, buf_span,
+                                    TapeRingBuf::IsOnWorkerWriteThread())) {
+      errno = EINVAL;
+      return -1;
+    }
+  }
   return ::write(t_fd, buffer, count);
 }
 
@@ -1445,6 +1457,8 @@ bool generic_tape_device::EnsureRingBufReady()
       }
       return 0;
     };
+    ops.should_abort_fn
+        = [this]() -> bool { return IsCryptoGuardTripped(); };
     ops.commit_slot_fn
         = [this](const RingSlotHeader& hdr) { CommitRingSlot(hdr); };
     ops.replay_transform_fn = [this](uint8_t* payload, uint32_t payload_len,

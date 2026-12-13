@@ -764,6 +764,11 @@ bool DeviceControlRecord::WriteBlockToDev()
          edit_uint64_with_commas(max_cap, ed1), dev->print_name());
     if (dev->HasRingBuffer()) {
       if (!dev->DrainRingBuffer(dcr)) {
+        if (dev->IsCryptoGuardTripped()) {
+          dev->dev_errno = EINVAL;
+          dev->DiscardRingBuffer();
+          return false;
+        }
         dev->PrepareRingErrorForReplay(dcr);
       }
     }
@@ -777,7 +782,7 @@ bool DeviceControlRecord::WriteBlockToDev()
   // Limit maximum File size on volume to user specified value
   // Never route BB02 volume label blocks (PRE_LABEL / VOL_LABEL, at file 0 or
   // file 1 under ANSI/IBM labels) through the async ring buffer: Block 0/label
-  // must always be written synchronously to tape.
+  // must be written synchronously in cleartext before encryption key activation.
   // Option 2B: use TapeRingBuf only for single-stream tape writing
   // (num_writers <= 1 or exclusive BST_DESPOOLING despooler) when the block
   // fits ring_buffer_size; fall back to stock synchronous writes if 2+
@@ -797,6 +802,12 @@ bool DeviceControlRecord::WriteBlockToDev()
   // strictly preserved.
   if (!use_ring && !is_vol_label && dev->HasActiveRingData()) {
     if (!dev->DrainRingBuffer(dcr)) {
+      if (dev->IsCryptoGuardTripped()) {
+        dev->dev_errno = EINVAL;
+        if (dev->num_writers > 1) { dev->SetRingUnrecoverableError(true); }
+        dev->DiscardRingBuffer();
+        return false;
+      }
       dev->PrepareRingErrorForReplay(dcr);
       if (dev->CanWrite()) { TerminateWritingVolume(dcr); }
       RereadLastBlock(dcr);
@@ -811,7 +822,8 @@ bool DeviceControlRecord::WriteBlockToDev()
 
     if (use_ring && !ansi_labels) {
       if (!dev->EnqueueRingWeof(dcr, 1, true)) {
-        if (dev->dev_errno == EINVAL) {
+        if (dev->IsCryptoGuardTripped() || dev->dev_errno == EINVAL) {
+          if (dev->dev_errno == 0) { dev->dev_errno = EINVAL; }
           Jmsg1(jcr, M_FATAL, 0,
                 T_("Unrecoverable ring buffer WEOF error on %s.\n"),
                 dev->print_name());
@@ -832,6 +844,11 @@ bool DeviceControlRecord::WriteBlockToDev()
       }
     } else {
       if (use_ring && !dev->DrainRingBuffer(dcr)) {
+        if (dev->IsCryptoGuardTripped()) {
+          dev->dev_errno = EINVAL;
+          dev->DiscardRingBuffer();
+          return false;
+        }
         dev->PrepareRingErrorForReplay(dcr);
         if (jcr->IsJobCanceled()) {
           if (dev->num_writers > 1 && dev->CanWrite()) {
@@ -865,7 +882,8 @@ bool DeviceControlRecord::WriteBlockToDev()
 
   if (use_ring) {
     if (!dev->EnqueueRingBlock(dcr, block, wlen)) {
-      if (dev->dev_errno == EINVAL) {
+      if (dev->IsCryptoGuardTripped() || dev->dev_errno == EINVAL) {
+        if (dev->dev_errno == 0) { dev->dev_errno = EINVAL; }
         Jmsg1(jcr, M_FATAL, 0,
               T_("Unrecoverable ring buffer enqueue error on %s.\n"),
               dev->print_name());
@@ -1106,7 +1124,8 @@ bool DeviceControlRecord::WriteBlockToDevice()
   }
 
   if (!dcr->WriteBlockToDev()) {
-    if (jcr->IsJobCanceled() || jcr->is_JobType(JT_SYSTEM)) {
+    if (jcr->IsJobCanceled() || jcr->is_JobType(JT_SYSTEM)
+        || dev->IsCryptoGuardTripped()) {
       status = false;
     } else {
       status = FixupDeviceBlockWriteError(dcr);

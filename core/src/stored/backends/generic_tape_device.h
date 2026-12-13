@@ -32,6 +32,7 @@
 #include <memory>
 
 #include "stored/dev.h"
+#include "stored/lto_hw_crypto.h"
 #include "stored/tape_ring_buf.h"
 
 namespace storagedaemon {
@@ -126,6 +127,29 @@ class generic_tape_device : public Device {
   bool raw_weof(int num) override;
   ssize_t raw_d_write(int t_fd, const void* buffer, size_t count) override;
 
+  // LTO hardware encryption state & write-guard overrides
+  LtoHwEncState* GetHwEncState() override { return &m_hw_enc; }
+  bool IsCryptoGuardTripped() const override
+  {
+    return m_hw_enc.IsGuardTripped();
+  }
+  void ClearCryptoGuardTripped() override { m_hw_enc.ClearGuardTripped(); }
+  void ClearHwEncryptionKey() override
+  {
+    if (IsOpen()
+        && (m_hw_enc.IsActive()
+            || (device_resource && device_resource->IsHwCryptoConfigured()))) {
+      m_hw_enc.ClearKey(this);
+    }
+  }
+  bool VerifyHwEncryptionForReuse(DeviceControlRecord*) override
+  {
+    if (!device_resource || !device_resource->IsHwCryptoConfigured()) {
+      return true;
+    }
+    return m_hw_enc.VerifyForReuse(this);
+  }
+
  private:
   bool do_mount(DeviceControlRecord* dcr, int mount, int dotimeout);
   void OsClrError();
@@ -137,6 +161,7 @@ class generic_tape_device : public Device {
                                     RingSlotHeader& hdr);
   bool IsDcrAttached(const DeviceControlRecord* candidate) const;
 
+  LtoHwEncState m_hw_enc;
   std::unique_ptr<TapeRingBuf> m_ring_buf;
   std::atomic<TapeRingBuf*> m_ring_buf_ptr{nullptr};
   DeviceControlRecord* m_ring_owner_dcr{nullptr};

@@ -298,6 +298,7 @@ bool WriteAnsiIbmLabels(DeviceControlRecord* dcr, int type, const char* VolName)
       return true;
     case B_ANSI_LABEL:
     case B_IBM_LABEL:
+      dev->label_type = label_type;
       ser_declare;
       Dmsg1(100, "Write ANSI label type=%d\n", label_type);
       len = strlen(VolName);

@@ -396,6 +396,17 @@ static void DoExtract(char* devname,
 
   EnableBackupPrivileges(nullptr, 1);
 
+  // Make sure where directory exists and that it is a directory before
+  // mounting the tape / loading any hardware decryption key into the drive.
+  if (stat(where, &statp) < 0) {
+    BErrNo be;
+    Emsg2(M_ERROR_TERM, 0, T_("Cannot stat %s. It must exist. ERR=%s\n"), where,
+          be.bstrerror());
+  }
+  if (!S_ISDIR(statp.st_mode)) {
+    Emsg1(M_ERROR_TERM, 0, T_("%s must be a directory.\n"), where);
+  }
+
   g_dcr = new DeviceControlRecord;
   g_jcr = SetupJcr("bextract", devname, bsr, director, g_dcr, VolumeName,
                    true); /* read device */
@@ -409,16 +420,6 @@ static void DoExtract(char* devname,
       != bRC_OK) {
     Jmsg(g_jcr, M_FATAL, 0,
          T_("bSdEventSetupRecordTranslation call failed!\n"));
-  }
-
-  // Make sure where directory exists and that it is a directory
-  if (stat(where, &statp) < 0) {
-    BErrNo be;
-    Emsg2(M_ERROR_TERM, 0, T_("Cannot stat %s. It must exist. ERR=%s\n"), where,
-          be.bstrerror());
-  }
-  if (!S_ISDIR(statp.st_mode)) {
-    Emsg1(M_ERROR_TERM, 0, T_("%s must be a directory.\n"), where);
   }
 
   free(g_jcr->where);
@@ -487,12 +488,14 @@ static bool StoreData(BareosFilePacket* bfd, char* data, const int32_t length)
     SetPortableBackup(bfd);
     if (!processWin32BackupAPIBlock(bfd, data, length)) {
       BErrNo be;
+      if (g_dcr && g_dcr->dev) { g_dcr->dev->ClearHwEncryptionKey(); }
       Emsg2(M_ERROR_TERM, 0, T_("Write error on %s: %s\n"), attr->ofname,
             be.bstrerror());
       return false;
     }
   } else if (bwrite(bfd, data, length) != (ssize_t)length) {
     BErrNo be;
+    if (g_dcr && g_dcr->dev) { g_dcr->dev->ClearHwEncryptionKey(); }
     Emsg2(M_ERROR_TERM, 0, T_("Write error on %s: %s\n"), attr->ofname,
           be.bstrerror());
     return false;
@@ -529,6 +532,7 @@ static bool RecordCb(DeviceControlRecord* dcr, DeviceRecord* rec)
 
       if (!UnpackAttributesRecord(jcr, rec->Stream, rec->data, rec->data_len,
                                   attr)) {
+        if (dcr && dcr->dev) { dcr->dev->ClearHwEncryptionKey(); }
         Emsg0(M_ERROR_TERM, 0, T_("Cannot continue.\n"));
       }
 
@@ -597,6 +601,7 @@ static bool RecordCb(DeviceControlRecord* dcr, DeviceRecord* rec)
             fileAddr = faddr;
             if (blseek(&g_bfd, (boffset_t)fileAddr, SEEK_SET) < 0) {
               BErrNo be;
+              if (dcr && dcr->dev) { dcr->dev->ClearHwEncryptionKey(); }
               Emsg2(M_ERROR_TERM, 0, T_("Seek error on %s: %s\n"), attr->ofname,
                     be.bstrerror());
             }

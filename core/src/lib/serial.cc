@@ -287,11 +287,15 @@ float64_t unserial_float64(uint8_t** const ptr)
 
 void UnserialString(uint8_t** const ptr, char* const str, int max)
 {
-  int i;
+  int i = 0;
   char* src = (char*)(*ptr);
   char* dest = str;
-  for (i = 0; i < max && src[i] != 0; i++) { dest[i] = src[i]; }
-  dest[i++] = 0; /* Terminate output string */
-  *ptr += i;     /* update pointer */
+  if (max > 0) {
+    for (; i < max - 1 && src[i] != 0; i++) { dest[i] = src[i]; }
+    dest[i] = 0; /* Terminate output string */
+  }
+  while (src[i] != 0) { i++; }
+  i++; /* advance past terminating NUL */
+  *ptr += i; /* update pointer */
   // Dmsg2(000, "unser src=%s dest=%s\n", src, dest);
 }

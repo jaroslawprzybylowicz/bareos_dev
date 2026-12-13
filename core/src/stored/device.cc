@@ -126,7 +126,8 @@ bool FixupDeviceBlockWriteError(DeviceControlRecord* dcr, int retries)
     FreeBlock(dcr->block);
     dcr->block = block;
     dev->Lock();
-    if (dcr->jcr && dcr->jcr->IsJobCanceled() && dev->num_writers > 1) {
+    if (dcr->jcr && dcr->jcr->IsJobCanceled() && !dev->IsCryptoGuardTripped()
+        && dev->num_writers > 1) {
       dev->SetPendingEotMount(true);
       dev->PrepareRingErrorForReplay(dcr);
     } else {
@@ -209,12 +210,19 @@ bool FixupDeviceBlockWriteError(DeviceControlRecord* dcr, int retries)
   if (dev->HasUnreplayedRingData()) {
     Dmsg0(100, "Replay unacknowledged ring buffer slots to new volume\n");
     if (!dev->ReplayRingBuffer(dcr)) {
-      if (dcr->jcr && dcr->jcr->IsJobCanceled() && dev->num_writers > 1) {
+      if (dcr->jcr && dcr->jcr->IsJobCanceled()
+          && !dev->IsCryptoGuardTripped() && dev->num_writers > 1) {
         dev->PrepareRingErrorForReplay(dcr);
         if (dev->CanWrite()) { TerminateWritingVolume(dcr); }
         goto bail_out;
       }
-      if (dcr->jcr && dcr->jcr->IsJobCanceled()) {
+      if ((dcr->jcr && dcr->jcr->IsJobCanceled())
+          || dev->IsCryptoGuardTripped()) {
+        if (dev->num_writers > 1) {
+          dev->SetRingUnrecoverableError(true);
+          dev->SetAteot();
+          dev->ClearAppend();
+        }
         dev->DiscardRingBuffer();
         goto bail_out;
       }
@@ -241,10 +249,17 @@ bool FixupDeviceBlockWriteError(DeviceControlRecord* dcr, int retries)
   /* Write overflow block to device */
   Dmsg0(190, "Write overflow block to dev\n");
   if (!dcr->WriteBlockToDev()) {
-    if (dcr->jcr && dcr->jcr->IsJobCanceled() && dev->num_writers > 1) {
+    if (dcr->jcr && dcr->jcr->IsJobCanceled()
+        && !dev->IsCryptoGuardTripped() && dev->num_writers > 1) {
       goto bail_out;
     }
-    if (dcr->jcr && dcr->jcr->IsJobCanceled()) {
+    if ((dcr->jcr && dcr->jcr->IsJobCanceled())
+        || dev->IsCryptoGuardTripped()) {
+      if (dev->num_writers > 1) {
+        dev->SetRingUnrecoverableError(true);
+        dev->SetAteot();
+        dev->ClearAppend();
+      }
       dev->DiscardRingBuffer();
       goto bail_out;
     }
@@ -285,6 +300,7 @@ bool DrainRingBufferWithEotFixup(DeviceControlRecord* dcr)
   int retries = 4;
   while (!ok && retries-- > 0) {
     if ((dcr->jcr && dcr->jcr->IsJobCanceled())
+        || dev->IsCryptoGuardTripped()
         || dev->HasRingUnrecoverableError()) {
       break;
     }
@@ -305,12 +321,13 @@ bool DrainRingBufferWithEotFixup(DeviceControlRecord* dcr)
     ok = dev->DrainRingBuffer(dcr);
   }
   if (!ok) {
-    if (dcr->jcr && dcr->jcr->IsJobCanceled()
+    if (dcr->jcr && dcr->jcr->IsJobCanceled() && !dev->IsCryptoGuardTripped()
         && !dev->HasRingUnrecoverableError() && dev->num_writers > 1) {
       dev->PrepareRingErrorForReplay(dcr);
     } else {
       dev->SetPendingEotMount(false);
-      if (!(dcr->jcr && dcr->jcr->IsJobCanceled()) || dev->num_writers > 1) {
+      if (!(dcr->jcr && dcr->jcr->IsJobCanceled()) || dev->num_writers > 1
+          || dev->IsCryptoGuardTripped()) {
         dev->SetRingUnrecoverableError(true);
       }
       if (dev->num_writers > 1) {

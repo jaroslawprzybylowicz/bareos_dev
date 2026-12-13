@@ -348,6 +348,7 @@ bail_out:
   unlock_mutex(mount_mutex);
 
 no_lock_bail_out:
+  dev->ClearHwEncryptionKey();
   return false;
 }
 
@@ -439,6 +440,16 @@ int DeviceControlRecord::CheckVolumeLabel(bool& ask, bool& autochanger)
         goto check_next_volume;
       }
 
+      /* If VolumeName already matches the mounted label, VOL_NAME_ERROR came
+       * from a post-label rejection (e.g. bSdEventLabelVerified) rather than a
+       * different pool cartridge; do not loop back to check_read_volume. */
+      if (bstrcmp(VolumeName, dev->VolHdr.VolumeName)) {
+        VolumeUnused(dcr);
+        dev->ClearLabeled();
+        ask = true;
+        goto check_next_volume;
+      }
+
       /* OK, we got a different volume mounted. First save the
        *  requested Volume info (dcr) structure, then query if
        *  this volume is really OK. If not, put back the desired
@@ -487,7 +498,10 @@ int DeviceControlRecord::CheckVolumeLabel(bool& ask, bool& autochanger)
         setVolCatInfo(false);
         goto check_next_volume;
       }
-      break; /* got a Volume */
+      /* Re-read the accepted volume label so post-verification hooks (HW
+       * encryption key activation, bSdEventLabelVerified, SetBlocksizes) run
+       * with dcr->VolumeName == dev->VolHdr.VolumeName. */
+      goto check_read_volume;
     }
     // At this point, we assume we have a blank tape mounted.
     case VOL_IO_ERROR:
@@ -543,10 +557,10 @@ bool DeviceControlRecord::DoUnload()
 {
   DeviceControlRecord* dcr = this;
 
-  // Flush buffered writes BEFORE bSdEventVolumeUnload (skip when !CanWrite(),
-  // e.g. EOT switch preserving replay slots).
+  // Flush buffered encrypted writes BEFORE bSdEventVolumeUnload clears the
+  // drive key (skip when !CanWrite(), e.g. EOT switch preserving replay slots).
   if (dev && dev->HasRingBuffer() && dev->CanWrite()
-      && (!jcr || !jcr->IsJobCanceled())) {
+      && !dev->IsCryptoGuardTripped() && (!jcr || !jcr->IsJobCanceled())) {
     dev->rLock();
     const bool drained = dev->DrainRingBuffer(dcr);
     if (!drained) { dev->DiscardRingBuffer(); }
@@ -835,8 +849,12 @@ void DeviceControlRecord::ReleaseVolume()
     dev->close(dcr);
   }
 
-  // If we have not closed the device, then at least rewind the tape
-  if (dev->IsOpen()) { dev->OfflineOrRewind(); }
+  // If we have not closed the device, clear any active HW encryption key and
+  // rewind/offline the tape so released drives do not retain volume keys.
+  if (dev->IsOpen()) {
+    dev->ClearHwEncryptionKey();
+    dev->OfflineOrRewind();
+  }
   Dmsg0(190, "ReleaseVolume\n");
 }
 

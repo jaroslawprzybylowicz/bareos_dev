@@ -182,10 +182,16 @@ struct Volume_Label {
   char LabelProg[50]{};             /**< Label program name */
   char ProgVersion[50]{};           /**< Program version */
   char ProgDate[50]{};              /**< Program build date/time */
+
+  /* Optional BareosHwDrLabelMagic trailing extension (VerNum == 20 compatible) */
+  uint8_t VolEncryptedMode{};  /**< 0=Plain, 1=Hardware, 2=HardwareStrong */
+  char EncCipherKey[16384]{};  /**< Base64 GPG-wrapped 32B volume key
+                                    (holds ~20+ RSA-4096 recipients) */
+  char MasterKeyId[1024]{};    /**< Master GPG fingerprint(s)/key ID(s) */
 };
 
 #define SER_LENGTH_Volume_Label \
-  1024 /**< max serialised length of volume label */
+  20480 /**< max serialised length of volume label (fits in 64KiB Block 0) */
 #define SER_LENGTH_Session_Label \
   1024 /**< max serialised length of session label */
 

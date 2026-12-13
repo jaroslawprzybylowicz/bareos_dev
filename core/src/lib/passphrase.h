@@ -69,19 +69,29 @@ constexpr bool StartsWithAsciiIgnoreCase(std::string_view str,
 
 }  // namespace passphrase_detail
 
+constexpr bool DecodeHexKey32(
+    std::string_view hex,
+    std::array<uint8_t, kScsiKeyByteLength>& out) noexcept
+{
+  if (hex.size() != kScsiKeyByteLength * 2u) { return false; }
+  for (std::size_t i = 0; i < kScsiKeyByteLength; ++i) {
+    const int hi = passphrase_detail::DecodeHexNibble(hex[i * 2u]);
+    const int lo = passphrase_detail::DecodeHexNibble(hex[i * 2u + 1u]);
+    if (hi < 0 || lo < 0) { return false; }
+    out[i] = static_cast<uint8_t>((hi << 4) | lo);
+  }
+  return true;
+}
+
 constexpr std::optional<std::array<uint8_t, kScsiKeyByteLength>>
 DecodeScsiEncryptionKey(std::string_view key) noexcept
 {
   if (key.starts_with(kHexKeyPrefix)) {
     if (key.size() != kHexKeyStringLength) { return std::nullopt; }
 
-    const std::string_view hex = key.substr(kHexKeyPrefix.size());
     std::array<uint8_t, kScsiKeyByteLength> out{};
-    for (std::size_t i = 0; i < kScsiKeyByteLength; ++i) {
-      const int hi = passphrase_detail::DecodeHexNibble(hex[i * 2]);
-      const int lo = passphrase_detail::DecodeHexNibble(hex[i * 2 + 1]);
-      if (hi < 0 || lo < 0) { return std::nullopt; }
-      out[i] = static_cast<uint8_t>((hi << 4) | lo);
+    if (!DecodeHexKey32(key.substr(kHexKeyPrefix.size()), out)) {
+      return std::nullopt;
     }
     return out;
   }

@@ -395,7 +395,7 @@ static void do_ls(char*)
 }
 
 // Called here for each record from ReadRecords()
-static bool RecordCb(DeviceControlRecord*, DeviceRecord* t_rec)
+static bool RecordCb(DeviceControlRecord* cb_dcr, DeviceRecord* t_rec)
 {
   PoolMem record_str(PM_MESSAGE);
 
@@ -411,6 +411,8 @@ static bool RecordCb(DeviceControlRecord*, DeviceRecord* t_rec)
       if (!UnpackAttributesRecord(jcr, t_rec->Stream, t_rec->data,
                                   t_rec->data_len, attr)) {
         if (!forge_on) {
+          if (cb_dcr && cb_dcr->dev) { cb_dcr->dev->ClearHwEncryptionKey(); }
+          else if (dev) { dev->ClearHwEncryptionKey(); }
           Emsg0(M_ERROR_TERM, 0, T_("Cannot continue.\n"));
         } else {
           Emsg0(M_ERROR, 0, T_("Attrib unpack error!\n"));

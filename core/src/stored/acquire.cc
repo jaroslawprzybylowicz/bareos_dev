@@ -244,7 +244,10 @@ bool AcquireDeviceForRead(DeviceControlRecord* dcr)
 
     /* See if we are changing the volume in the device.
      * If so we need to force a reread of the tape label. */
-    if (dev->device_resource->drive_crypto_enabled
+    const bool hw_crypto_enabled
+        = dev->device_resource->drive_crypto_enabled
+          || dev->device_resource->IsHwCryptoConfigured();
+    if (hw_crypto_enabled
         || (dev->HasCap(CAP_ALWAYSOPEN)
             && !bstrcmp(dev->VolHdr.VolumeName, dcr->VolumeName))) {
       dev->ClearLabeled();
@@ -277,8 +280,7 @@ bool AcquireDeviceForRead(DeviceControlRecord* dcr)
 
     /* See if we are changing the volume in the device.
      * If so we need to force a reread of the tape label. */
-    if (!dev->device_resource->drive_crypto_enabled
-        && dev->HasCap(CAP_ALWAYSOPEN)
+    if (!hw_crypto_enabled && dev->HasCap(CAP_ALWAYSOPEN)
         && bstrcmp(dev->VolHdr.VolumeName, dcr->VolumeName)) {
       vol_label_status = VOL_OK;
     } else {
@@ -361,6 +363,7 @@ bool AcquireDeviceForRead(DeviceControlRecord* dcr)
   } /* end while loop */
 
   if (!retval) {
+    dev->ClearHwEncryptionKey();
     Jmsg1(jcr, M_FATAL, 0,
           T_("Too many errors trying to mount device %s for reading.\n"),
           dev->print_name());
@@ -433,9 +436,9 @@ DeviceControlRecord* AcquireDeviceForAppend(DeviceControlRecord* dcr)
   // Fast-path reuse when the device is already mounted and appendable
   // (concurrent writers or AlwaysOpen = yes sequential jobs). Avoids rewinding
   // under an active writer/ring buffer and eliminates full-tape rewind+MTEOM
-  // between sequential jobs.
+  // between sequential jobs while enforcing KIC & guard-tripped invariants.
   if (dev->CanAppend() && dev->IsOpen() && dev->IsLabeled() && !dev->AtWeot()
-      && !dev->MustUnload()
+      && !dev->MustUnload() && !dev->IsCryptoGuardTripped()
       && !dev->HasPendingEotMount() && !dev->HasRingUnrecoverableError()
       && bstrcmp(dcr->pool_name, dev->pool_name)
       && bstrcmp(dcr->pool_type, dev->pool_type)) {
@@ -445,7 +448,8 @@ DeviceControlRecord* AcquireDeviceForAppend(DeviceControlRecord* dcr)
       const bool within_vol_jobs
           = (dev->VolCatInfo.VolCatMaxJobs == 0)
             || (dev->VolCatInfo.VolCatJobs < dev->VolCatInfo.VolCatMaxJobs);
-      if (vol_appendable && within_vol_jobs) {
+      if (vol_appendable && within_vol_jobs
+          && dev->VerifyHwEncryptionForReuse(dcr)) {
         bstrncpy(dcr->VolumeName, dev->VolHdr.VolumeName,
                  sizeof(dcr->VolumeName));
         dcr->VolCatInfo = dev->VolCatInfo;
@@ -478,7 +482,7 @@ DeviceControlRecord* AcquireDeviceForAppend(DeviceControlRecord* dcr)
           && dcr->VolCatInfo.VolCatFiles == dev->GetFile()
           && ((dcr->VolCatInfo.VolCatMaxJobs == 0)
               || (dcr->VolCatInfo.VolCatJobs < dcr->VolCatInfo.VolCatMaxJobs))
-          && dcr->IsTapePositionOk()
+          && dcr->IsTapePositionOk() && dev->VerifyHwEncryptionForReuse(dcr)
           && reserve_volume(dcr, dev->VolHdr.VolumeName) != nullptr) {
         dev->Lock();
         dev->VolCatInfo = dcr->VolCatInfo;
@@ -513,6 +517,10 @@ DeviceControlRecord* AcquireDeviceForAppend(DeviceControlRecord* dcr)
     if (dev->num_writers == 0) {
       dev->SetPendingEotMount(false);
       dev->SetRingUnrecoverableError(false);
+      if (dev->IsCryptoGuardTripped()) {
+        dev->ClearAppend();
+        dev->ClearCryptoGuardTripped();
+      }
     }
     dev->rLock(true);
     BlockDevice(dev, BST_DOING_ACQUIRE);
@@ -599,7 +607,9 @@ bool ReleaseDevice(DeviceControlRecord* dcr)
     dev->Lock();
     const bool has_writers = dev->num_writers > 0;
     dev->Unlock();
-    if (has_writers && !DrainRingBufferWithEotFixup(dcr)) {
+    if (has_writers
+        && (!DrainRingBufferWithEotFixup(dcr)
+            || dev->IsCryptoGuardTripped())) {
       jcr->setJobStatusWithPriorityCheck(JS_ErrorTerminated);
       retval = false;
     }
@@ -623,6 +633,7 @@ bool ReleaseDevice(DeviceControlRecord* dcr)
       VolumeCatalogInfo* vol = &dev->VolCatInfo;
 
       dev->ClearRead(); /* clear read bit */
+      dev->ClearHwEncryptionKey();
       Dmsg2(150, "dir_update_vol_info. label=%d Vol=%s\n", dev->IsLabeled(),
             vol->VolCatName);
       if (dev->IsLabeled() && vol->VolCatName[0] != 0) {
@@ -645,13 +656,14 @@ bool ReleaseDevice(DeviceControlRecord* dcr)
         dev->SetPendingEotMount(false);
         dev->SetRingUnrecoverableError(false);
         if (dev->HasRingBuffer()
-            && (jcr->IsJobCanceled() || !retval
+            && (jcr->IsJobCanceled() || !retval || dev->IsCryptoGuardTripped()
                 || dev->HasUnreplayedRingData()
                 || dev->RingBufferedPayloadBytes() > 0)) {
           dev->DiscardRingBuffer();
         }
       } else if (dev->HasRingBuffer() && dev->IsRingOwnedBy(dcr)
-                 && (jcr->IsJobCanceled() || !retval)) {
+                 && (jcr->IsJobCanceled() || !retval
+                     || dev->IsCryptoGuardTripped())) {
         dev->DiscardRingBuffer();
       }
 
@@ -704,9 +716,27 @@ bool ReleaseDevice(DeviceControlRecord* dcr)
                 dev->getVolCatName(), dev->print_name());
         }
         if (dev->num_writers == 0) { /* if not being used */
+          if (dev->IsCryptoGuardTripped()) {
+            jcr->setJobStatusWithPriorityCheck(JS_ErrorTerminated);
+            retval = false;
+            dev->ClearAppend();
+            dev->ClearHwEncryptionKey();
+            dev->ClearCryptoGuardTripped();
+          } else if (!dev->CanAppend() || dev->AtWeot()) {
+            dev->ClearHwEncryptionKey();
+          }
           VolumeUnused(dcr); /*  we obviously are not using the volume */
         }
       } else if (dev->num_writers == 0) {
+        if (dev->IsCryptoGuardTripped()) {
+          jcr->setJobStatusWithPriorityCheck(JS_ErrorTerminated);
+          retval = false;
+          dev->ClearAppend();
+          dev->ClearHwEncryptionKey();
+          dev->ClearCryptoGuardTripped();
+        } else {
+          dev->ClearHwEncryptionKey();
+        }
         VolumeUnused(dcr);
       }
 

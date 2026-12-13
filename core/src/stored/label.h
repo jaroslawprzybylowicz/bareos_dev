@@ -30,6 +30,7 @@ void CreateVolumeLabel(Device* dev, const char* VolName, const char* PoolName);
 #define ANSI_VOL_LABEL 0
 #define ANSI_EOF_LABEL 1
 #define ANSI_EOV_LABEL 2
+inline constexpr std::size_t kAnsiLabelSize = 80;
 
 bool WriteAnsiIbmLabels(DeviceControlRecord* dcr,
                         int type,

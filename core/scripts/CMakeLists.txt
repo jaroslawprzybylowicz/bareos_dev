@@ -61,6 +61,7 @@ if(NOT client-only)
   install(
     FILES ${CMAKE_CURRENT_BINARY_DIR}/mtx-changer
           ${CMAKE_CURRENT_BINARY_DIR}/disk-changer s3cmd-wrapper.sh
+          bareos-key-manager.py
     PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE
                 WORLD_READ WORLD_EXECUTE
     DESTINATION "${scriptdir}"
